@@ -4267,6 +4267,8 @@ print(json.dumps({
             "v1.6.0",
             "1.6.0-rc.01",
             "1.06.0",
+            "1.6.1٢",
+            "１.6.0",
         ):
             with self.subTest(version=version):
                 invalid = copy.deepcopy(self.roadmap)
