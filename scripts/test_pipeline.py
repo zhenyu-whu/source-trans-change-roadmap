@@ -23,9 +23,16 @@ from index_sources import (
 )
 from render_outputs import render
 from safe_output import SafeOutputTree
-from openspec_delta import parse_main_spec
+from openspec_delta import (
+    is_openspec_generated_placeholder_purpose,
+    is_placeholder_purpose,
+    parse_delta_spec,
+    parse_main_spec,
+)
+import openspec_runtime as openspec_runtime_module
 from openspec_runtime import (
     OpenSpecExecutionError,
+    openspec_version,
     replay_forward_workspace,
     run_archive_with_mutation_audit,
 )
@@ -35,16 +42,19 @@ from resolve_packet import (
     _gate_state_digest,
     _outcome_receipt_digest,
     _resolve_main_specs,
+    _safe_directory_digest,
     _source_markdown,
     as_markdown,
     resolve,
 )
 from validate_roadmap import (
+    Reporter,
     _canonical_digest,
     _checked_sections_digest,
     _content_sha256,
     _forward_artifact_set_digest,
     _forward_archive_contract,
+    _validate_forward_delta_contract,
     _forward_test_digest,
     compute_skill_tree_sha256,
     current_skill_nested_commit,
@@ -67,6 +77,13 @@ class PacketPipelineTest(unittest.TestCase):
             prefix="source-roadmap-test-", dir="/tmp"
         )
         self.root = Path(self.temp.name)
+        self.trust_temp = tempfile.TemporaryDirectory(
+            prefix="source-roadmap-external-trust-", dir="/tmp"
+        )
+        self.trust_root = Path(self.trust_temp.name)
+        self.gate_trust_policy_path = (
+            self.trust_root / "gate-trust-policy.json"
+        )
         docs = self.root / "docs"
         docs.mkdir()
         self.source = docs / "source.md"
@@ -1075,13 +1092,14 @@ Historical reference: `docs/old-source.md`.
         self,
         roadmap,
         outcome_evidence="The archived P0 behavior was exercised end to end.",
+        revision="a" * 40,
     ):
         gate = roadmap["stage_gates"][0]
         (self.root / "openspec").mkdir(exist_ok=True)
         (self.root / "openspec" / "config.yaml").write_text(
             "schema: spec-driven\n", encoding="utf-8"
         )
-        archive_refs = []
+        archived_directories = {}
         for requirement in gate["requirements"]:
             archived_change = requirement["change"]
             archive_relative = (
@@ -1091,6 +1109,10 @@ Historical reference: `docs/old-source.md`.
             )
             archive_directory = self.root / archive_relative
             archive_directory.mkdir(parents=True, exist_ok=True)
+            archived_directories[archived_change] = (
+                archive_relative,
+                archive_directory,
+            )
             forward = next(
                 entry
                 for entry in roadmap["selection_evidence"][
@@ -1145,27 +1167,164 @@ Historical reference: `docs/old-source.md`.
                     ),
                     encoding="utf-8",
                 )
+        archive_records = []
+        for archived_change in sorted(archived_directories):
+            archive_relative, archive_directory = archived_directories[
+                archived_change
+            ]
+            tree_sha, tree_failures = _safe_directory_digest(
+                self.root, archive_directory
+            )
+            self.assertFalse(tree_failures, tree_failures)
+            self.assertIsNotNone(tree_sha)
+            archive_records.append(
+                {
+                    "change": archived_change,
+                    "archive_path": archive_relative,
+                    "tree_sha256": tree_sha,
+                }
+            )
+        archive_set_sha256 = _canonical_digest(archive_records)
+
+        verifier_path = self.trust_root / "verify-gate-outcome"
+        verifier_path.write_text(
+            """#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--root", required=True)
+parser.add_argument("--evidence", required=True)
+parser.add_argument("--check-id", required=True)
+parser.add_argument("--gate", required=True)
+parser.add_argument("--milestone", required=True)
+parser.add_argument("--archive-set-sha256", required=True)
+parser.add_argument("--evidence-sha256", required=True)
+args = parser.parse_args()
+raw = open(args.evidence, "rb").read()
+try:
+    evidence = json.loads(raw.decode("utf-8"))
+except Exception:
+    sys.exit(2)
+expected_fields = {
+    "schema_version", "kind", "check_id", "gate", "subject",
+    "archive_set_sha256", "producer", "command", "observed_at",
+    "commit", "outcome",
+}
+verifier_id = "trusted-test-verifier:" + args.check_id
+valid = (
+    isinstance(evidence, dict)
+    and set(evidence) == expected_fields
+    and evidence.get("schema_version") == "1.0"
+    and evidence.get("kind") == "openspec-gate-outcome-evidence"
+    and evidence.get("check_id") == args.check_id
+    and evidence.get("gate") == args.gate
+    and evidence.get("subject") == args.milestone
+    and evidence.get("archive_set_sha256") == args.archive_set_sha256
+    and evidence.get("producer") == verifier_id
+    and evidence.get("command") == "verify-gate-outcome-v1"
+    and isinstance(evidence.get("outcome"), str)
+    and len(evidence.get("outcome", "").strip()) >= 20
+    and hashlib.sha256(raw).hexdigest() == args.evidence_sha256
+)
+if not valid:
+    sys.exit(3)
+print(json.dumps({
+    "valid": True,
+    "verifier_id": verifier_id,
+    "check_id": args.check_id,
+    "subject": args.milestone,
+    "evidence_sha256": args.evidence_sha256,
+    "archive_set_sha256": args.archive_set_sha256,
+}, sort_keys=True))
+""",
+            encoding="utf-8",
+        )
+        verifier_path.chmod(0o700)
+        verifier_sha = hashlib.sha256(verifier_path.read_bytes()).hexdigest()
+        policy = {
+            "schema_version": "1.0",
+            "kind": "openspec-gate-trust-policy",
+            "verifiers": [
+                {
+                    "id": "trusted-test-verifier:{}".format(check_id),
+                    "check_id": check_id,
+                    "executable": str(verifier_path),
+                    "executable_sha256": verifier_sha,
+                    "command": "verify-gate-outcome-v1",
+                    "timeout_seconds": 5,
+                }
+                for check_id in gate["required_evidence"]
+            ],
+        }
+        self.gate_trust_policy_path.write_text(
+            json.dumps(policy, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        archive_refs = []
+        for archived_change in sorted(archived_directories):
+            archive_relative, _ = archived_directories[archived_change]
+            checks = []
+            for check_id in gate["required_evidence"]:
+                verifier_id = "trusted-test-verifier:{}".format(check_id)
+                evidence_relative = (
+                    "openspec/gate-evidence/{}/{}/{}.json".format(
+                        gate["id"], archived_change, check_id
+                    )
+                )
+                evidence = {
+                    "schema_version": "1.0",
+                    "kind": "openspec-gate-outcome-evidence",
+                    "check_id": check_id,
+                    "gate": gate["id"],
+                    "subject": gate["milestone"],
+                    "archive_set_sha256": archive_set_sha256,
+                    "producer": verifier_id,
+                    "command": "verify-gate-outcome-v1",
+                    "observed_at": "2026-07-27T00:00:00Z",
+                    "commit": revision,
+                    "outcome": outcome_evidence,
+                }
+                evidence_path = self.root / evidence_relative
+                evidence_path.parent.mkdir(parents=True, exist_ok=True)
+                evidence_bytes = (
+                    json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"
+                ).encode("utf-8")
+                evidence_path.write_bytes(evidence_bytes)
+                checks.append(
+                    {
+                        "id": check_id,
+                        "verifier": verifier_id,
+                        "evidence_path": evidence_relative,
+                        "evidence_sha256": hashlib.sha256(
+                            evidence_bytes
+                        ).hexdigest(),
+                        "subject": gate["milestone"],
+                        "producer": verifier_id,
+                        "command": "verify-gate-outcome-v1",
+                        "observed_at": "2026-07-27T00:00:00Z",
+                        "commit": revision,
+                    }
+                )
             receipt_relative = (
                 "openspec/gate-receipts/{}/{}.json".format(
                     gate["id"], archived_change
                 )
             )
             receipt = {
-                "schema_version": "1.0",
+                "schema_version": "1.1",
                 "kind": "openspec-outcome-receipt",
                 "roadmap_sha256": _canonical_digest(roadmap),
                 "source_set_digest": roadmap["source_set_digest"],
                 "stage_gate_id": gate["id"],
+                "milestone": gate["milestone"],
                 "change": archived_change,
                 "archive_path": archive_relative,
-                "checks": [
-                    {
-                        "id": check_id,
-                        "status": "PASS",
-                        "evidence": outcome_evidence,
-                    }
-                    for check_id in gate["required_evidence"]
-                ],
+                "archive_set_sha256": archive_set_sha256,
+                "checks": checks,
             }
             receipt["receipt_sha256"] = _outcome_receipt_digest(receipt)
             receipt_path = self.root / receipt_relative
@@ -1182,7 +1341,7 @@ Historical reference: `docs/old-source.md`.
                 }
             )
         state = {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "kind": "openspec-roadmap-gate-state",
             "roadmap_sha256": _canonical_digest(roadmap),
             "source_set_digest": roadmap["source_set_digest"],
@@ -1192,10 +1351,26 @@ Historical reference: `docs/old-source.md`.
             "requirements_sha256": _canonical_digest(
                 gate["requirements"]
             ),
+            "archive_set_sha256": archive_set_sha256,
             "outcome_receipts": archive_refs,
         }
         state["gate_state_sha256"] = _gate_state_digest(state)
         return state
+
+    def _rewrite_first_gate_receipt(self, state, mutate):
+        rewritten = copy.deepcopy(state)
+        reference = rewritten["outcome_receipts"][0]
+        receipt_path = self.root / reference["path"]
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        mutate(receipt)
+        receipt["receipt_sha256"] = _outcome_receipt_digest(receipt)
+        receipt_bytes = (
+            json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        receipt_path.write_bytes(receipt_bytes)
+        reference["sha256"] = hashlib.sha256(receipt_bytes).hexdigest()
+        rewritten["gate_state_sha256"] = _gate_state_digest(rewritten)
+        return rewritten
 
     def _rehash_forward_evaluation(self, roadmap) -> None:
         evidence_by_key = {
@@ -1285,6 +1460,52 @@ Historical reference: `docs/old-source.md`.
                 if capability["id"] in effects
             },
         }
+
+    def _forward_delta_contract_issues(
+        self,
+        phase,
+        outline_impact,
+        full_impact,
+        delta_content,
+        seeds=None,
+    ):
+        change_name = "legacy-fanout-probe"
+        capability = outline_impact["capability"]
+        reporter = Reporter()
+        _validate_forward_delta_contract(
+            phase,
+            change_name,
+            {
+                "capability_impacts": [copy.deepcopy(outline_impact)]
+            },
+            {
+                "capability_impacts": [copy.deepcopy(full_impact)],
+                "artifact_brief": {
+                    "specs": [
+                        {
+                            "capability": capability,
+                            "requirement_seeds": copy.deepcopy(
+                                seeds or []
+                            ),
+                        }
+                    ]
+                },
+            },
+            [
+                {
+                    "kind": "delta-spec",
+                    "path": (
+                        "openspec/changes/{}/specs/{}/spec.md".format(
+                            change_name, capability
+                        )
+                    ),
+                    "content": delta_content,
+                }
+            ],
+            reporter,
+            "selection_evidence.forward_tests[probe]",
+        )
+        return reporter.issues
 
     def _convert_selection_to_legacy(self, roadmap) -> None:
         selection = roadmap["selection_evidence"]
@@ -1476,6 +1697,7 @@ Historical reference: `docs/old-source.md`.
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+        self.trust_temp.cleanup()
 
     def test_positive_pipeline_and_selection_evidence(self) -> None:
         self.assertTrue(
@@ -1495,6 +1717,7 @@ Historical reference: `docs/old-source.md`.
         second_output = self.root / "out-second"
         manifest = render(roadmap_path, index_path, first_output)
         self.assertEqual(manifest["schema_version"], "1.2")
+
         self.assertEqual(
             manifest["skill_provenance"],
             self.roadmap["skill_provenance"],
@@ -1544,6 +1767,67 @@ Historical reference: `docs/old-source.md`.
         self.assertTrue(payload["ok"], payload)
         seed = payload["artifacts"]["specs"][0]["requirement_seeds"][0]
         self.assertIn("observable example", seed["sources"][0]["excerpt"])
+
+    def test_templates_track_replay_and_gate_runtime_contracts(self) -> None:
+        assets = SCRIPT_DIR.parent / "assets"
+        selection = json.loads(
+            (assets / "selection-record.template.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        archive_replay = selection["forward_tests"][0][
+            "archive_replay"
+        ]
+        self.assertEqual(archive_replay["status"], "PASS")
+        self.assertEqual(
+            set(archive_replay),
+            {
+                "status",
+                "command",
+                "post_validation_command",
+                "purpose_remediation_required",
+                "purpose_remediation",
+                "raw_archive_post_state_sha256",
+                "raw_archive_closed_world_sha256",
+                "remediated_closed_world_sha256",
+                "expected_post_state_sha256",
+            },
+        )
+        gate_state = json.loads(
+            (assets / "gate-state.template.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(gate_state["schema_version"], "1.2")
+        self.assertIn("archive_set_sha256", gate_state)
+        receipt = json.loads(
+            (assets / "outcome-receipt.template.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(receipt["schema_version"], "1.1")
+        self.assertEqual(
+            set(receipt["checks"][0]),
+            {
+                "id",
+                "verifier",
+                "evidence_path",
+                "evidence_sha256",
+                "subject",
+                "producer",
+                "command",
+                "observed_at",
+                "commit",
+            },
+        )
+        trust_policy = json.loads(
+            (assets / "gate-trust-policy.template.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            trust_policy["kind"], "openspec-gate-trust-policy"
+        )
 
     def test_source_change_is_freshness_failure(self) -> None:
         self.source.write_text(
@@ -2374,6 +2658,55 @@ Historical reference: `docs/old-source.md`.
         self._refresh_selection(chained)
         report = validate_roadmap(chained, self.index, strict=True)
         self.assertTrue(report["valid"], report)
+        spec_path = self.root / impact["expected_base"]["spec_path"]
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec_path.write_text(
+            "# Example Behavior Specification\n\n"
+            "## Purpose\n\n"
+            "Describe the legacy example behavior before its ordered rename "
+            "and modification are proposed.\n\n"
+            "## Requirements\n\n"
+            "### Requirement: Legacy example\n\n"
+            "The system SHALL preserve the legacy example baseline.\n\n"
+            "#### Scenario: A valid use succeeds\n\n"
+            "- **WHEN** a valid use occurs\n"
+            "- **THEN** it succeeds\n\n"
+            "#### Scenario: An invalid use is rejected\n\n"
+            "- **WHEN** an invalid use occurs\n"
+            "- **THEN** it is rejected\n",
+            encoding="utf-8",
+        )
+        payload = resolve(
+            self.root, chained, self.index, "add-example-behavior"
+        )
+        self.assertTrue(payload["ok"], payload)
+        modified_handoff = next(
+            handoff
+            for handoff in payload["operation_handoffs"]
+            if handoff["operation"]["op"] == "MODIFIED"
+        )
+        self.assertEqual(
+            modified_handoff["base_requirement"], "Legacy example"
+        )
+        self.assertEqual(
+            modified_handoff["rename_then_modify"],
+            {"from": "Legacy example", "to": "Expose the example"},
+        )
+        self.assertIn(
+            "### Requirement: Legacy example",
+            modified_handoff["current_requirement_block"],
+        )
+        self.assertEqual(
+            modified_handoff["current_scenario_names"],
+            [
+                "A valid use succeeds",
+                "An invalid use is rejected",
+            ],
+        )
+        self.assertIn(
+            "Ordered chain: `RENAMED(Legacy example→Expose the example)`",
+            as_markdown(payload),
+        )
 
     def test_retire_allows_only_removed_ops_and_no_seeds(self) -> None:
         invalid = copy.deepcopy(self.roadmap)
@@ -2473,6 +2806,283 @@ Historical reference: `docs/old-source.md`.
                 entry["change"],
                 removed["openspec"]["version"],
                 self._archive_contract_for_entry(removed, entry),
+            )
+
+    def test_delta_structure_and_removed_metadata_are_fence_aware(self) -> None:
+        fenced_metadata = parse_delta_spec(
+            "## REMOVED Requirements\n\n"
+            "### Requirement: Retire the legacy behavior\n\n"
+            "```markdown\n"
+            "**Reason**: This fenced sentence is not metadata.\n\n"
+            "**Migration**: This fenced sentence is not metadata.\n"
+            "```\n\n"
+            "#### Scenario: Legacy use\n\n"
+            "- **WHEN** a legacy client calls the behavior\n"
+            "- **THEN** the migration is required\n"
+        )
+        self.assertTrue(fenced_metadata["errors"])
+        self.assertEqual(
+            fenced_metadata["REMOVED"][0]["reason"], ""
+        )
+        self.assertEqual(
+            fenced_metadata["REMOVED"][0]["migration"], ""
+        )
+
+        for malformed_body in (
+            (
+                "**Reason**: First reason.\n\n"
+                "**Reason**: Duplicate reason.\n\n"
+                "**Migration**: Use the replacement."
+            ),
+            (
+                "**Reason**: Retire the old behavior.\n\n"
+                "**Migration**: Use the replacement.\n\n"
+                "**Migration**: Duplicate migration."
+            ),
+            (
+                "#### Scenario: Legacy use\n\n"
+                "- **WHEN** it is called\n"
+                "- **THEN** it is retired\n\n"
+                "**Reason**: Too late.\n\n"
+                "**Migration**: Too late."
+            ),
+        ):
+            with self.subTest(body=malformed_body):
+                parsed = parse_delta_spec(
+                    "## REMOVED Requirements\n\n"
+                    "### Requirement: Retire the legacy behavior\n\n"
+                    "{}\n".format(malformed_body)
+                )
+                self.assertTrue(parsed["errors"], parsed)
+
+        fenced_structure = parse_delta_spec(
+            "```markdown\n"
+            "## REMOVED Requirements\n\n"
+            "### Requirement: Fenced fake requirement\n"
+            "```\n\n"
+            "## ADDED Requirements\n\n"
+            "### Requirement: Real behavior\n\n"
+            "The system SHALL preserve fenced examples as body text.\n\n"
+            "```markdown\n"
+            "### Requirement: Nested fake requirement\n\n"
+            "#### Scenario: Nested fake scenario\n"
+            "```\n\n"
+            "#### Scenario: Real scenario\n\n"
+            "- **WHEN** the behavior is used\n"
+            "- **THEN** it succeeds\n"
+        )
+        self.assertEqual(fenced_structure["errors"], [])
+        self.assertEqual(fenced_structure["sections"], ["ADDED"])
+        self.assertEqual(
+            [item["name"] for item in fenced_structure["ADDED"]],
+            ["Real behavior"],
+        )
+        self.assertEqual(
+            fenced_structure["ADDED"][0]["scenarios"],
+            ["Real scenario"],
+        )
+        self.assertIn(
+            "### Requirement: Nested fake requirement",
+            fenced_structure["ADDED"][0]["raw"],
+        )
+        fenced_rename = parse_delta_spec(
+            "## RENAMED Requirements\n\n"
+            "```markdown\n"
+            "FROM: `### Requirement: Fenced old`\n"
+            "TO: `### Requirement: Fenced new`\n"
+            "```\n\n"
+            "FROM: `### Requirement: Real old`\n"
+            "TO: `### Requirement: Real new`\n"
+        )
+        self.assertEqual(fenced_rename["errors"], [])
+        self.assertEqual(
+            fenced_rename["RENAMED"],
+            [{"from": "Real old", "to": "Real new"}],
+        )
+        fenced_main = parse_main_spec(
+            "```markdown\n"
+            "# Fenced fake title\n"
+            "## Purpose\n\nFenced fake purpose.\n"
+            "## Requirements\n\n"
+            "### Requirement: Fenced fake requirement\n"
+            "```\n\n"
+            "# Real Specification\n\n"
+            "## Purpose\n\n"
+            "Describe the real capability and its observable behavior.\n\n"
+            "## Requirements\n\n"
+            "### Requirement: Real requirement\n\n"
+            "The system SHALL preserve the real behavior.\n\n"
+            "#### Scenario: Real main scenario\n\n"
+            "- **WHEN** it is used\n"
+            "- **THEN** it succeeds\n"
+        )
+        self.assertEqual(fenced_main["errors"], [])
+        self.assertEqual(fenced_main["title"], "Real Specification")
+        self.assertEqual(
+            [item["name"] for item in fenced_main["requirements"]],
+            ["Real requirement"],
+        )
+        for label, fenced_prefix in (
+            (
+                "tilde",
+                "~~~markdown\n"
+                "## REMOVED Requirements\n"
+                "### Requirement: Tilde fake\n"
+                "~~~\n",
+            ),
+            (
+                "long-backtick",
+                "````markdown\n"
+                "## REMOVED Requirements\n"
+                "```\n"
+                "### Requirement: Inner-three-backtick fake\n"
+                "```\n"
+                "````\n",
+            ),
+        ):
+            with self.subTest(fence=label):
+                parsed = parse_delta_spec(
+                    fenced_prefix
+                    + "\n## ADDED Requirements\n\n"
+                    "### Requirement: Outside real\n\n"
+                    "The system SHALL preserve the outside behavior.\n\n"
+                    "#### Scenario: Outside scenario\n\n"
+                    "- **WHEN** it is used\n"
+                    "- **THEN** it succeeds\n"
+                )
+                self.assertEqual(parsed["errors"], [])
+                self.assertEqual(parsed["sections"], ["ADDED"])
+                self.assertEqual(
+                    [item["name"] for item in parsed["ADDED"]],
+                    ["Outside real"],
+                )
+
+    def test_purpose_quality_is_canonical_across_all_boundaries(self) -> None:
+        rejected = [
+            "",
+            "TBD",
+            "TODO",
+            "TBA",
+            "TBC",
+            "FIXME",
+            "N/A",
+            "placeholder",
+            "<insert purpose here>",
+            "Update Purpose after archive.",
+            (
+                "FIXME: replace this placeholder Purpose with a real "
+                "capability description before proposing production artifacts."
+            ),
+            (
+                "TODO: write a source-backed Purpose before using this "
+                "capability in production."
+            ),
+            "XXX: write a real purpose here.",
+            (
+                "TBD - replace this template Purpose with a complete "
+                "capability description before proposing."
+            ),
+            (
+                "Template: insert the capability Purpose here before "
+                "proposing production artifacts."
+            ),
+            (
+                "TBD - created by archiving change add-example. "
+                "Update Purpose after archive."
+            ),
+        ]
+        for value in rejected:
+            with self.subTest(value=value):
+                self.assertTrue(is_placeholder_purpose(value))
+        substantive = (
+            "Reject TODO markers supplied by clients while preserving "
+            "substantive descriptions of behavior."
+        )
+        self.assertFalse(is_placeholder_purpose(substantive))
+        self.assertFalse(
+            is_openspec_generated_placeholder_purpose(substantive)
+        )
+        self.assertTrue(
+            is_openspec_generated_placeholder_purpose(rejected[-1])
+        )
+
+        invalid_roadmap = copy.deepcopy(self.roadmap)
+        invalid_roadmap["capabilities"][0]["purpose"] = "FIXME"
+        report = validate_roadmap(
+            invalid_roadmap,
+            self.index,
+            strict=False,
+            replay_forward=False,
+        )
+        self.assertIn(
+            "placeholder-capability-purpose",
+            {issue["code"] for issue in report["issues"]},
+        )
+
+        invalid_outline = copy.deepcopy(
+            self.roadmap["selection_evidence"]["outlines"][0]
+        )
+        invalid_outline["capabilities"][0][
+            "purpose"
+        ] = "<insert purpose here>"
+        outline_report = validate_outline(
+            invalid_outline, self.index, strict=False
+        )
+        self.assertIn(
+            "placeholder-capability-purpose",
+            {issue["code"] for issue in outline_report["issues"]},
+        )
+
+        live = copy.deepcopy(self.roadmap)
+        live["capabilities"][0]["lifecycle"] = "existing"
+        live["capabilities"][0]["introduced_by"] = None
+        impact = live["changes"][0]["capability_impacts"][0]
+        impact["capability_effect"] = "evolve"
+        impact["expected_base"]["state"] = "present"
+        impact["requirement_ops"][0]["op"] = "MODIFIED"
+        spec_path = self.root / impact["expected_base"]["spec_path"]
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec_path.write_text(
+            "# Example Specification\n\n"
+            "## Purpose\n\nFIXME\n\n"
+            "## Requirements\n\n"
+            "### Requirement: Expose the example\n\n"
+            "The system SHALL expose the example.\n\n"
+            "#### Scenario: Use the example\n\n"
+            "- **WHEN** it is used\n"
+            "- **THEN** it succeeds\n",
+            encoding="utf-8",
+        )
+        snapshots, failures = _resolve_main_specs(
+            self.root, live, live["changes"][0]
+        )
+        self.assertEqual(snapshots[0]["purpose"], "FIXME")
+        self.assertIn(
+            "placeholder-main-spec-purpose",
+            {failure["code"] for failure in failures},
+        )
+
+        entry = next(
+            item
+            for item in self.roadmap["selection_evidence"][
+                "forward_tests"
+            ]
+            if item["phase"] == "revised-expansion"
+        )
+        contract = self._archive_contract_for_entry(
+            self.roadmap, entry
+        )
+        contract["purpose_seeds"]["example-behavior"] = (
+            "FIXME: replace this placeholder Purpose with a real "
+            "capability description before proposing production artifacts."
+        )
+        with self.assertRaises(OpenSpecExecutionError):
+            replay_forward_workspace(
+                entry["artifacts"],
+                entry["artifact_set_sha256"],
+                entry["change"],
+                self.roadmap["openspec"]["version"],
+                contract,
             )
 
     def test_nonempty_document_preamble_becomes_coverage_section(self) -> None:
@@ -2828,15 +3438,38 @@ Historical reference: `docs/old-source.md`.
 
         complete = self._make_gate_state(gated)
         passed = resolve(
-            self.root, gated, self.index, target, [complete]
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
         )
         self.assertTrue(passed["ok"], passed)
+        passed_markdown = as_markdown(passed)
+        self.assertIn("milestone `p0-end-to-end`: **PASS**", passed_markdown)
+        self.assertIn("anchor `add-example-behavior`", passed_markdown)
+        self.assertIn("1 required changes", passed_markdown)
+
+        no_policy = resolve(
+            self.root, gated, self.index, target, [complete]
+        )
+        self.assertFalse(no_policy["ok"])
+        self.assertIn(
+            "gate-trust-policy-missing",
+            {failure["code"] for failure in no_policy["failures"]},
+        )
 
         stale = copy.deepcopy(complete)
         stale["roadmap_sha256"] = "0" * 64
         stale["gate_state_sha256"] = _gate_state_digest(stale)
         result = resolve(
-            self.root, gated, self.index, target, [stale]
+            self.root,
+            gated,
+            self.index,
+            target,
+            [stale],
+            gate_trust_policy_path=self.gate_trust_policy_path,
         )
         self.assertIn(
             "gate-state-binding-mismatch",
@@ -2849,6 +3482,7 @@ Historical reference: `docs/old-source.md`.
             self.index,
             target,
             [complete, copy.deepcopy(complete)],
+            gate_trust_policy_path=self.gate_trust_policy_path,
         )
         self.assertIn(
             "duplicate-gate-state",
@@ -2865,6 +3499,7 @@ Historical reference: `docs/old-source.md`.
             self.index,
             target,
             [complete, unexpected_state],
+            gate_trust_policy_path=self.gate_trust_policy_path,
         )
         self.assertIn(
             "unexpected-gate-state",
@@ -2877,7 +3512,12 @@ Historical reference: `docs/old-source.md`.
             incomplete
         )
         result = resolve(
-            self.root, gated, self.index, target, [incomplete]
+            self.root,
+            gated,
+            self.index,
+            target,
+            [incomplete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
         )
         self.assertIn(
             "gate-receipt-closure",
@@ -2901,7 +3541,12 @@ Historical reference: `docs/old-source.md`.
             failed_state
         )
         result = resolve(
-            self.root, gated, self.index, target, [failed_state]
+            self.root,
+            gated,
+            self.index,
+            target,
+            [failed_state],
+            gate_trust_policy_path=self.gate_trust_policy_path,
         )
         self.assertIn(
             "gate-receipt-check-failed",
@@ -2916,11 +3561,243 @@ Historical reference: `docs/old-source.md`.
             b'{"ok":false}\n'
         )
         result = resolve(
-            self.root, gated, self.index, target, [complete]
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
         )
         self.assertIn(
             "gate-receipt-byte-drift",
             {failure["code"] for failure in result["failures"]},
+        )
+
+        sha256_revision = self._make_gate_state(
+            gated, revision="b" * 64
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [sha256_revision],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertTrue(result["ok"], result)
+
+    def test_gate_verifier_and_archive_bindings_fail_closed(self) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target = self._add_p1_change(gated)
+
+        malformed = self._make_gate_state(gated)
+        malformed = self._rewrite_first_gate_receipt(
+            malformed,
+            lambda receipt: receipt["checks"].__setitem__(
+                0, {"id": "end-to-end-outcome"}
+            ),
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [malformed],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn(
+            "gate-receipt-check-failed",
+            {failure["code"] for failure in result["failures"]},
+        )
+        self.assertTrue(
+            any(
+                "fields are invalid" in failure["message"]
+                for failure in result["failures"]
+                if failure["code"] == "gate-receipt-check-failed"
+            ),
+            result,
+        )
+
+        drifted = self._make_gate_state(gated)
+        receipt_reference = drifted["outcome_receipts"][0]
+        receipt = json.loads(
+            (self.root / receipt_reference["path"]).read_text(
+                encoding="utf-8"
+            )
+        )
+        evidence_path = self.root / receipt["checks"][0]["evidence_path"]
+        evidence_path.write_bytes(
+            evidence_path.read_bytes() + b"\n"
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [drifted],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "gate-receipt-check-failed",
+            {failure["code"] for failure in result["failures"]},
+        )
+        self.assertTrue(
+            any(
+                "evidence artifact digest differs" in failure["message"]
+                for failure in result["failures"]
+                if failure["code"] == "gate-receipt-check-failed"
+            ),
+            result,
+        )
+
+        producer_tamper = self._make_gate_state(gated)
+        producer_tamper = self._rewrite_first_gate_receipt(
+            producer_tamper,
+            lambda receipt: receipt["checks"][0].__setitem__(
+                "producer", "self-authored-prose"
+            ),
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [producer_tamper],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "gate-receipt-check-failed",
+            {failure["code"] for failure in result["failures"]},
+        )
+
+        archive_tamper = self._make_gate_state(gated)
+        archive_path = (
+            self.root
+            / "openspec/changes/archive/"
+            "2026-07-27-add-example-behavior/proposal.md"
+        )
+        archive_path.write_bytes(archive_path.read_bytes() + b"\n")
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [archive_tamper],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "gate-archive-set-binding-mismatch",
+            {failure["code"] for failure in result["failures"]},
+        )
+
+        verifier_tamper = self._make_gate_state(gated)
+        policy = json.loads(
+            self.gate_trust_policy_path.read_text(encoding="utf-8")
+        )
+        verifier_path = Path(policy["verifiers"][0]["executable"])
+        verifier_path.write_bytes(verifier_path.read_bytes() + b"\n")
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [verifier_tamper],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "gate-receipt-check-failed",
+            {failure["code"] for failure in result["failures"]},
+        )
+        self.assertTrue(
+            any(
+                "verifier executable digest differs" in failure["message"]
+                for failure in result["failures"]
+                if failure["code"] == "gate-receipt-check-failed"
+            ),
+            result,
+        )
+
+        inside_project = self._make_gate_state(gated)
+        project_policy = self.root / "project-authored-policy.json"
+        project_policy.write_bytes(
+            self.gate_trust_policy_path.read_bytes()
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [inside_project],
+            gate_trust_policy_path=project_policy,
+        )
+        self.assertFalse(result["ok"], result)
+        self.assertIn(
+            "gate-trust-policy-inside-project",
+            {failure["code"] for failure in result["failures"]},
+        )
+
+        outside_alias_state = self._make_gate_state(gated)
+        outside_alias = self.trust_root / "alias-to-project-policy.json"
+        outside_alias.symlink_to(project_policy)
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [outside_alias_state],
+            gate_trust_policy_path=outside_alias,
+        )
+        self.assertIn(
+            "gate-trust-policy-inside-project",
+            {failure["code"] for failure in result["failures"]},
+        )
+
+        inside_symlink_state = self._make_gate_state(gated)
+        inside_symlink = self.root / "symlink-to-external-policy.json"
+        inside_symlink.symlink_to(self.gate_trust_policy_path)
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [inside_symlink_state],
+            gate_trust_policy_path=inside_symlink,
+        )
+        self.assertIn(
+            "gate-trust-policy-unreadable",
+            {failure["code"] for failure in result["failures"]},
+        )
+
+    def test_strict_spec_failure_marks_each_gate_snapshot_failed(self) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target = self._add_p1_change(gated)
+        state = self._make_gate_state(gated)
+        failed_strict = {
+            "report": {
+                "summary": {"totals": {"items": 1, "failed": 1}}
+            }
+        }
+        with mock.patch.object(
+            resolve_packet_module,
+            "run_openspec_json",
+            return_value=failed_strict,
+        ):
+            result = resolve(
+                self.root,
+                gated,
+                self.index,
+                target,
+                [state],
+                gate_trust_policy_path=self.gate_trust_policy_path,
+            )
+        self.assertFalse(result["ok"])
+        self.assertIn(
+            "authoritative-spec-validation-failed",
+            {failure["code"] for failure in result["failures"]},
+        )
+        self.assertEqual(
+            result["phase_gate_snapshot"][0]["status"], "FAIL"
         )
 
     def test_resolver_calls_only_authoritative_gate_resolution(self) -> None:
@@ -2936,7 +3813,12 @@ Historical reference: `docs/old-source.md`.
             wraps=authoritative,
         ) as trusted:
             result = resolve(
-                self.root, gated, self.index, target, [state]
+                self.root,
+                gated,
+                self.index,
+                target,
+                [state],
+                gate_trust_policy_path=self.gate_trust_policy_path,
             )
         self.assertTrue(result["ok"], result)
         trusted.assert_called_once()
@@ -2959,16 +3841,57 @@ Historical reference: `docs/old-source.md`.
             bootstrap_forward_test=True,
         )
         self.assertTrue(result["ok"], result)
-        self.assertEqual(result["mode"], "forward-test-bootstrap")
         self.assertEqual(
-            result["forward_test_bootstrap"]["expansion_binding"],
+            result["kind"], "forward-test-bootstrap-workspace"
+        )
+        self.assertEqual(result["mode"], "forward-test-bootstrap")
+        self.assertIs(result["propose_eligible"], False)
+        for forbidden in (
+            "artifacts",
+            "artifact_order",
+            "operation_handoffs",
+            "refinement_contracts",
+            "forward_test_bootstrap",
+        ):
+            self.assertNotIn(forbidden, result)
+        self.assertEqual(
+            result["evidence_materialization"]["expansion_binding"],
             revised_expansion_binding(
                 bootstrapping, bootstrapping["changes"][0]
             ),
         )
+        self.assertEqual(
+            result["evidence_materialization"][
+                "fixed_replay_commands"
+            ],
+            [
+                "openspec validate --specs --strict --json",
+                (
+                    "openspec validate add-example-behavior "
+                    "--strict --json"
+                ),
+                "openspec archive add-example-behavior -y --json",
+                "openspec validate --specs --strict --json",
+            ],
+        )
         bootstrap_markdown = as_markdown(result)
         self.assertIn("Mode: `forward-test-bootstrap`", bootstrap_markdown)
         self.assertIn("Do not invoke propose from bootstrap mode", bootstrap_markdown)
+        self.assertNotIn("## 1. Proposal directives", bootstrap_markdown)
+        self.assertNotIn("## 2. Specs", bootstrap_markdown)
+
+        ordinary_valid = resolve(
+            self.root,
+            self.roadmap,
+            self.index,
+            "add-example-behavior",
+        )
+        self.assertTrue(ordinary_valid["ok"], ordinary_valid)
+        self.assertEqual(
+            ordinary_valid["kind"], "resolved-change-packet"
+        )
+        self.assertIs(ordinary_valid["propose_eligible"], True)
+        self.assertEqual(ordinary_valid["mode"], "propose")
 
         ordinary = resolve(
             self.root,
@@ -3213,6 +4136,192 @@ Historical reference: `docs/old-source.md`.
         self.assertIn(
             "incomplete-revised-forward-test-roles",
             {issue["code"] for issue in report["issues"]},
+        )
+
+    def test_legacy_historical_slot_allows_nonempty_same_type_fanout(self) -> None:
+        delta = (
+            "## ADDED Requirements\n\n"
+            "### Requirement: First atomic behavior\n\n"
+            "The system SHALL expose the first atomic behavior.\n\n"
+            "#### Scenario: First behavior succeeds\n\n"
+            "- **WHEN** the first behavior is requested\n"
+            "- **THEN** it succeeds\n\n"
+            "### Requirement: Second atomic behavior\n\n"
+            "The system SHALL expose the second atomic behavior.\n\n"
+            "#### Scenario: Second behavior succeeds\n\n"
+            "- **WHEN** the second behavior is requested\n"
+            "- **THEN** it succeeds\n"
+        )
+        legacy_impact = {
+            "capability": "legacy-fanout",
+            "capability_effect": "introduce",
+            "requirement_ops": ["ADDED"],
+        }
+        issues = self._forward_delta_contract_issues(
+            "historical-comparison",
+            legacy_impact,
+            legacy_impact,
+            delta,
+        )
+        self.assertEqual(issues, [])
+
+    def test_legacy_historical_rejects_missing_or_undeclared_types(self) -> None:
+        added_only = (
+            "## ADDED Requirements\n\n"
+            "### Requirement: Declared addition\n\n"
+            "The system SHALL expose the declared addition.\n\n"
+            "#### Scenario: Addition succeeds\n\n"
+            "- **WHEN** it is requested\n"
+            "- **THEN** it succeeds\n"
+        )
+        missing_impact = {
+            "capability": "legacy-fanout",
+            "capability_effect": "introduce",
+            "requirement_ops": ["ADDED", "REMOVED"],
+        }
+        missing = self._forward_delta_contract_issues(
+            "historical-comparison",
+            missing_impact,
+            missing_impact,
+            added_only,
+        )
+        self.assertTrue(
+            any(
+                issue["code"]
+                == "forward-test-historical-operation-closure"
+                and "missing ['REMOVED']" in issue["message"]
+                for issue in missing
+            ),
+            missing,
+        )
+
+        undeclared_delta = (
+            added_only
+            + "\n## MODIFIED Requirements\n\n"
+            "### Requirement: Undeclared modification\n\n"
+            "The system SHALL preserve the modified behavior.\n\n"
+            "#### Scenario: Modification succeeds\n\n"
+            "- **WHEN** it is requested\n"
+            "- **THEN** it succeeds\n"
+        )
+        declared_added = {
+            "capability": "legacy-fanout",
+            "capability_effect": "introduce",
+            "requirement_ops": ["ADDED"],
+        }
+        undeclared = self._forward_delta_contract_issues(
+            "historical-comparison",
+            declared_added,
+            declared_added,
+            undeclared_delta,
+        )
+        self.assertTrue(
+            any(
+                issue["code"]
+                == "forward-test-historical-operation-closure"
+                and "undeclared ['MODIFIED']" in issue["message"]
+                for issue in undeclared
+            ),
+            undeclared,
+        )
+
+    def test_legacy_historical_rejects_duplicate_parsed_identity(self) -> None:
+        duplicated = (
+            "## ADDED Requirements\n\n"
+            "### Requirement: Duplicate identity\n\n"
+            "The system SHALL expose one version.\n\n"
+            "#### Scenario: First duplicate\n\n"
+            "- **WHEN** it is requested\n"
+            "- **THEN** it succeeds\n\n"
+            "### Requirement: Duplicate identity\n\n"
+            "The system SHALL expose another version.\n\n"
+            "#### Scenario: Second duplicate\n\n"
+            "- **WHEN** it is requested again\n"
+            "- **THEN** it succeeds\n"
+        )
+        legacy_impact = {
+            "capability": "legacy-fanout",
+            "capability_effect": "introduce",
+            "requirement_ops": ["ADDED"],
+        }
+        issues = self._forward_delta_contract_issues(
+            "historical-comparison",
+            legacy_impact,
+            legacy_impact,
+            duplicated,
+        )
+        codes = {issue["code"] for issue in issues}
+        self.assertIn("forward-test-delta-parse", codes)
+        self.assertIn(
+            "forward-test-historical-identity-closure", codes
+        )
+
+    def test_native_historical_and_revised_remain_exact_not_fanout(self) -> None:
+        delta = (
+            "## ADDED Requirements\n\n"
+            "### Requirement: First atomic behavior\n\n"
+            "The system SHALL expose the first atomic behavior.\n\n"
+            "#### Scenario: First behavior succeeds\n\n"
+            "- **WHEN** the first behavior is requested\n"
+            "- **THEN** it succeeds\n\n"
+            "### Requirement: Undeclared second behavior\n\n"
+            "The system SHALL expose an undeclared second behavior.\n\n"
+            "#### Scenario: Second behavior succeeds\n\n"
+            "- **WHEN** the second behavior is requested\n"
+            "- **THEN** it succeeds\n"
+        )
+        native_impact = {
+            "capability": "legacy-fanout",
+            "capability_effect": "introduce",
+            "requirement_summaries": [
+                {
+                    "op": "ADDED",
+                    "summary": "One compact native obligation.",
+                    "summary_sha256": "0" * 64,
+                }
+            ],
+        }
+        native_issues = self._forward_delta_contract_issues(
+            "historical-comparison",
+            native_impact,
+            native_impact,
+            delta,
+        )
+        self.assertIn(
+            "forward-test-historical-operation-closure",
+            {issue["code"] for issue in native_issues},
+        )
+
+        revised_impact = {
+            "capability": "legacy-fanout",
+            "capability_effect": "introduce",
+            "requirement_ops": [
+                {
+                    "op": "ADDED",
+                    "requirement": "First atomic behavior",
+                }
+            ],
+        }
+        revised_issues = self._forward_delta_contract_issues(
+            "revised-expansion",
+            native_impact,
+            revised_impact,
+            delta,
+            seeds=[
+                {
+                    "name": "First atomic behavior",
+                    "behavior": (
+                        "The system SHALL expose the first atomic behavior."
+                    ),
+                    "scenario_obligations": [
+                        "First behavior succeeds"
+                    ],
+                }
+            ],
+        )
+        self.assertIn(
+            "forward-test-operation-closure",
+            {issue["code"] for issue in revised_issues},
         )
 
     def test_challenger_quality_fail_is_preserved_but_revised_winner_must_pass(self) -> None:
@@ -3561,6 +4670,54 @@ Historical reference: `docs/old-source.md`.
                 self.roadmap["openspec"]["version"],
                 contract,
             )
+
+    def test_openspec_version_cache_is_bound_to_executable_bytes(self) -> None:
+        fake_openspec = self.root / "fake-openspec"
+        fake_openspec.write_text(
+            "#!/bin/sh\nprintf '1.6.0\\n'\n",
+            encoding="utf-8",
+        )
+        fake_openspec.chmod(0o700)
+        openspec_runtime_module._VERSION_CACHE.clear()
+        openspec_runtime_module._REPLAY_CACHE.clear()
+        try:
+            with mock.patch(
+                "openspec_runtime.shutil.which",
+                return_value=str(fake_openspec),
+            ):
+                self.assertEqual(
+                    openspec_version("1.6.0", self.root), "1.6.0"
+                )
+                original_fingerprint = next(
+                    iter(openspec_runtime_module._VERSION_CACHE)
+                )
+                fake_openspec.write_text(
+                    "#!/bin/sh\nprintf '9.9.9\\n'\n",
+                    encoding="utf-8",
+                )
+                fake_openspec.chmod(0o700)
+                with self.assertRaises(OpenSpecExecutionError):
+                    openspec_version("1.6.0", self.root)
+                self.assertEqual(
+                    len(openspec_runtime_module._VERSION_CACHE), 2
+                )
+                self.assertIn(
+                    "9.9.9",
+                    set(openspec_runtime_module._VERSION_CACHE.values()),
+                )
+                self.assertNotEqual(
+                    original_fingerprint,
+                    next(
+                        key
+                        for key, version in (
+                            openspec_runtime_module._VERSION_CACHE.items()
+                        )
+                        if version == "9.9.9"
+                    ),
+                )
+        finally:
+            openspec_runtime_module._VERSION_CACHE.clear()
+            openspec_runtime_module._REPLAY_CACHE.clear()
 
     def test_challenger_only_introduced_capability_uses_outline_purpose(self) -> None:
         outline = copy.deepcopy(

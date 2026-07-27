@@ -36,7 +36,8 @@ Reject a candidate if any applies:
 - A four/five-capability change lacks a sizing exception, or any change touches more than five.
 - Representative generated OpenSpec artifacts fail strict validation.
 - A later stage starts without a complete predecessor-milestone gate receipt.
-- Selected summaries/legacy slots do not map bijectively to atomic operations and seeds.
+- Native selected summaries do not close exact operations/seeds, or preserved legacy v1 slots fail
+  declared-type coverage, permit undeclared types, or contain duplicate parsed identities.
 
 ## Weighted score
 

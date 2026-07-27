@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "kind": "openspec-gate-outcome-evidence",
+  "check_id": "<one exact stage_gate.required_evidence id>",
+  "gate": "p0-to-p1",
+  "subject": "p0-complete",
+  "archive_set_sha256": "<complete recomputed archive-set digest>",
+  "producer": "<external trust-policy verifier id>",
+  "command": "<exact command identity pinned by external trust policy>",
+  "observed_at": "YYYY-MM-DDTHH:MM:SSZ",
+  "commit": "<40- or 64-character lowercase Git object id, or verifier-mapped stable revision>",
+  "outcome": "<verifier-specific structured or textual observation>"
+}

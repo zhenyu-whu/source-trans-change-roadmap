@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from openspec_delta import (
+    is_placeholder_purpose,
     normalize_contract_text,
     parse_delta_spec,
     parse_main_spec,
@@ -1598,7 +1599,13 @@ def validate_outline(
         capability_id = _require_text(capability, "id", reporter, path)
         _require_kebab(capability_id, reporter, "{}.id".format(path))
         _require_text(capability, "title", reporter, path)
-        _require_text(capability, "purpose", reporter, path)
+        purpose = _require_text(capability, "purpose", reporter, path)
+        if is_placeholder_purpose(purpose):
+            reporter.error(
+                "placeholder-capability-purpose",
+                "{}.purpose".format(path),
+                "must be a substantive Purpose, not a placeholder marker",
+            )
         lifecycle = capability.get("lifecycle")
         if lifecycle not in {"new", "existing"}:
             reporter.error(
@@ -3080,15 +3087,10 @@ def _validate_forward_delta_contract(
                 "{}: {}".format(capability, error),
             )
         for removed in parsed.get("REMOVED", []):
-            body = (
-                removed.get("body", "")
-                if isinstance(removed, dict)
-                else ""
-            )
-            if not re.search(
-                r"(?mi)^\s*\*\*Reason\*\*:\s*\S", body
-            ) or not re.search(
-                r"(?mi)^\s*\*\*Migration\*\*:\s*\S", body
+            if (
+                not isinstance(removed, dict)
+                or not removed.get("reason")
+                or not removed.get("migration")
             ):
                 reporter.error(
                     "forward-test-removed-metadata",
@@ -3111,23 +3113,64 @@ def _validate_forward_delta_contract(
                 expected_counts = Counter(
                     str(item.get("op")) for item in summaries
                 )
+                actual_counts = Counter(key[0] for key in actual_keys)
+                if actual_counts != expected_counts:
+                    reporter.error(
+                        "forward-test-historical-operation-closure",
+                        "{}.artifacts".format(path),
+                        "{} native operation counts must exactly match the preserved outline; expected {}, actual {}".format(
+                            capability,
+                            dict(expected_counts),
+                            dict(actual_counts),
+                        ),
+                    )
             else:
-                expected_counts = Counter(
+                declared_types = {
                     str(item)
                     for item in impact.get("requirement_ops", [])
                     if isinstance(item, str)
+                }
+                actual_types = {key[0] for key in actual_keys}
+                missing_types = sorted(declared_types - actual_types)
+                undeclared_types = sorted(actual_types - declared_types)
+                if missing_types or undeclared_types:
+                    reporter.error(
+                        "forward-test-historical-operation-closure",
+                        "{}.artifacts".format(path),
+                        "{} preserved legacy operation types require non-empty fanout with no undeclared types; missing {}, undeclared {}".format(
+                            capability,
+                            missing_types,
+                            undeclared_types,
+                        ),
+                    )
+                parsed_operations = [
+                    {
+                        "op": operation,
+                        "requirement": item.get("name"),
+                    }
+                    for operation in ("ADDED", "MODIFIED", "REMOVED")
+                    for item in parsed.get(operation, [])
+                    if isinstance(item, dict)
+                ]
+                parsed_operations.extend(
+                    {
+                        "op": "RENAMED",
+                        "from": item.get("from"),
+                        "to": item.get("to"),
+                    }
+                    for item in parsed.get("RENAMED", [])
+                    if isinstance(item, dict)
                 )
-            actual_counts = Counter(key[0] for key in actual_keys)
-            if actual_counts != expected_counts:
-                reporter.error(
-                    "forward-test-historical-operation-closure",
-                    "{}.artifacts".format(path),
-                    "{} operation counts must match the preserved outline; expected {}, actual {}".format(
-                        capability,
-                        dict(expected_counts),
-                        dict(actual_counts),
-                    ),
-                )
+                for conflict in requirement_operation_conflicts(
+                    parsed_operations
+                ):
+                    reporter.error(
+                        "forward-test-historical-identity-closure",
+                        "{}.artifacts".format(path),
+                        "{} legacy artifact identity conflict: {}".format(
+                            capability, conflict["message"]
+                        ),
+                    )
             continue
 
         operations = [
@@ -5111,7 +5154,13 @@ def validate_roadmap(
         else:
             capabilities[cap_id] = capability
         _require_text(capability, "title", reporter, path)
-        _require_text(capability, "purpose", reporter, path)
+        purpose = _require_text(capability, "purpose", reporter, path)
+        if is_placeholder_purpose(purpose):
+            reporter.error(
+                "placeholder-capability-purpose",
+                "{}.purpose".format(path),
+                "must be a substantive Purpose, not a placeholder marker",
+            )
         lifecycle = capability.get("lifecycle")
         if lifecycle not in {"new", "existing"}:
             reporter.error(

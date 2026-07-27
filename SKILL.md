@@ -20,8 +20,9 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - Require a direct `behavior-baseline` edge at `specs-synced` or `archived` before a later change
   touches a capability.
 - Model delivery-stage transitions with `phase-gate` / `outcome-verified` edges. A later stage is
-  blocked until every required predecessor is actually archived and an outcome receipt binds the
-  archived change, current main specs, and the gate's supplemental evidence checks.
+  blocked until every required predecessor is actually archived and an externally selected,
+  content-pinned verifier validates evidence bound to the complete archive set and current main
+  specs.
 - Preserve content-addressed outline-summary → atomic operation → seed refinement links. Never
   compress several selected obligations into one broad requirement.
 - Record the skill name, full nested-repository commit, schema version, and deterministic runtime
@@ -37,7 +38,8 @@ expand only the winner, and compile human views and packets from canonical JSON.
   expansion tests. Independent quality FAIL is evidence, not a result to rewrite as PASS.
 - Replay each representative through baseline spec validation, strict change validation, real
   disposable archive, exact raw post-state capture, deterministic Purpose remediation, and strict
-  post-spec validation. Cache only internally recomputed artifact bytes and the exact CLI version.
+  post-spec validation. Cache only internally recomputed artifact bytes and an OpenSpec executable
+  identity bound to real path, stat identity, content SHA-256, and exact CLI version.
 - Treat this representative replay as local synthetic-baseline evidence. It does not prove the
   cumulative dependency chain; after real artifacts exist, replay the roadmap in dependency order
   so each archived post-state becomes the next change's baseline.
@@ -177,6 +179,10 @@ openspec validate --specs --strict --json
 An empty baseline spec set is valid only when the JSON totals prove zero baseline items. For
 introduced capabilities, preserve both the raw tool-generated `TBD` Purpose state and a separate,
 auditable remediation that replaces only that Purpose from the outline/roadmap capability seed.
+Reject empty, abbreviated, marker-prefixed, template, or generated-placeholder Purpose seeds at
+outline, roadmap, live-main-spec, expected-state, and final-state boundaries. A substantive
+sentence may mention words such as TODO without becoming a placeholder. Remediation recognizes
+only the exact OpenSpec-generated placeholder family; it never overwrites arbitrary prose.
 Bind the raw and remediated closed-world spec manifests, exact expected post-state, archive
 totals, archived artifact bytes, and the fixed OpenSpec version. A non-zero archive result is
 always failure even when it emits JSON; retain its status codes and before/after tree digests in
@@ -207,6 +213,10 @@ The selected candidate and winner must both identify one evaluated, preserved ou
 the lowercase SHA-256 and full roadmap projection unconditionally; a new ID cannot bypass either.
 For a preserved v1 winner, retain its exact bytes and map each legacy operation slot using the
 outline digest, change, capability, operation index, and operation type.
+During historical replay, a preserved v1 slot is a type-presence contract rather than a block-count
+claim: each declared operation type appears at least once, no undeclared type appears, and parsed
+requirement identities are unique. One legacy slot may therefore expand to several atomic blocks.
+Native v1.2 historical entries and every revised entry retain exact operation closure.
 
 Declare `planning_profile` and a unique `stage_order`. Every change, milestone, and guardrail stage
 must be known; a deferred stage must be strictly later. For `decision-engine`, encode the P0/P1
@@ -247,10 +257,12 @@ For each change:
 - More than ten atomic seeds requires `atomic_fanout_exception` with the exact count and a revised
   root forward-test obligation; do not split a coherent legacy change merely to silence guidance.
 
-When a later stage is present, derive schema-1.1 gate state from
-`assets/gate-state.template.json` and one schema-1.0 receipt per predecessor from
-`assets/outcome-receipt.template.json`. Replace every placeholder; receipts are current project
-state, not roadmap-generation claims.
+When a later stage is present, derive schema-1.2 gate state from
+`assets/gate-state.template.json` and one verifier-backed schema-1.1 receipt per predecessor from
+`assets/outcome-receipt.template.json`. Copy `assets/gate-trust-policy.template.json` to a
+deliberately selected path outside the project root, pin each absolute verifier executable by
+SHA-256, and place its byte-addressed evidence artifacts inside the project. Replace every
+placeholder; receipts are current project state, not roadmap-generation claims.
 
 ### 6. Build artifact source contracts
 
@@ -294,7 +306,11 @@ python3 scripts/resolve_packet.py \
 
 This mode permits only the still-missing selection/forward-evidence closure. It remains strict on
 all other errors and warnings, source freshness, normative seeds, declared role membership, and
-live main-spec preconditions. Ordinary propose resolution never uses it.
+live main-spec preconditions. Its machine output is
+`kind: forward-test-bootstrap-workspace`, `propose_eligible: false`; it contains evidence
+materialization inputs and the fixed four-command replay, never ordinary `artifacts`,
+`operation_handoffs`, or refinement contracts. Ordinary propose resolution requires
+`kind: resolved-change-packet`, `propose_eligible: true`.
 
 ### 7. Render the winner
 
@@ -332,6 +348,7 @@ python3 scripts/resolve_packet.py \
   --index <final-output>/source-index.json \
   --change <change-name> \
   [--gate-state <gate-state-dir>/<stage-gate>.json] \
+  [--gate-trust-policy /absolute/external/path/gate-trust-policy.json] \
   --format markdown
 ```
 
@@ -340,9 +357,11 @@ Markdown members before resolving excerpts. For a stage-gated change, it rejects
 unexpected gate states and proves the complete predecessor milestone from authoritative state:
 each requirement gate is exactly `archived`, the active change is absent, exactly one real dated
 archive exists, archived deltas match roadmap operations, current main specs reflect those
-operations, strict spec validation passes, and one byte-bound outcome receipt supplies every
-declared supplemental check. Self-attestation and `strict-validation` as a supplemental evidence
-kind are rejected. Missing, stale, incomplete, or drifted gate state blocks propose.
+operations, strict spec validation passes, every receipt binds the recomputed complete archive-set
+digest, and each supplemental check is rerun by the exact externally pinned verifier against its
+byte-bound evidence artifact. A missing trust policy fails closed. Self-attestation and
+`strict-validation` as a supplemental evidence kind are rejected. Missing, stale, incomplete, or
+drifted gate state blocks propose.
 Re-index/replan rather than searching for similar prose.
 
 Read resolved material in proposal → specs → design → tasks order, including all three read classes,
@@ -367,7 +386,8 @@ Do not finish until:
 - At least three anonymous outlines and their strict reports are preserved.
 - A non-vetoed winner and complete evaluation/borrow evidence are saved.
 - Winner expansion matches the selected outline projection.
-- Native summaries or preserved legacy slots map bijectively to full operations and seeds.
+- Native summaries close exact operation cardinality; preserved legacy v1 slots close their
+  declared operation-type set, permit atomic fan-out, and retain unique parsed identities.
 - Skill commit/tree provenance matches the executing checkout.
 - Every later populated stage has one complete milestone gate and every target root has its direct
   phase edge.

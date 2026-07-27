@@ -6,10 +6,10 @@ from typing import Any, Dict, List, Tuple
 
 
 _DELTA_SECTION_RE = re.compile(
-    r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements\s*$"
+    r"^## (ADDED|MODIFIED|REMOVED|RENAMED) Requirements$"
 )
-_REQUIREMENT_RE = re.compile(r"^### Requirement:\s*(.+?)\s*$")
-_SCENARIO_RE = re.compile(r"^#### Scenario:\s*(.+?)\s*$")
+_REQUIREMENT_RE = re.compile(r"^### Requirement: (.+)$")
+_SCENARIO_RE = re.compile(r"^#### Scenario: (.+)$")
 _RENAME_FROM_RE = re.compile(
     r"^\s*-?\s*FROM:\s*`?### Requirement:\s*(.+?)`?\s*$"
 )
@@ -31,11 +31,112 @@ def normalize_markdown_block(value: str) -> str:
     return "\n".join(line.rstrip() for line in lines).strip() + "\n"
 
 
+def is_openspec_generated_placeholder_purpose(value: object) -> bool:
+    """Recognize the exact placeholder family emitted by OpenSpec archive."""
+
+    if not isinstance(value, str):
+        return False
+    normalized = " ".join(value.split())
+    return bool(
+        re.fullmatch(
+            r"TBD\s*-\s*created by archiving change\b.+?"
+            r"Update Purpose after archive\.?",
+            normalized,
+            re.IGNORECASE,
+        )
+    )
+
+
+def is_placeholder_purpose(value: object) -> bool:
+    """Reject placeholder-only Purpose values without banning prose mentions."""
+
+    if not isinstance(value, str) or not value.strip():
+        return True
+    normalized = " ".join(value.split()).strip()
+    if len(normalized) < 20 or len(re.findall(r"\b[\w'-]+\b", normalized)) < 3:
+        return True
+    if re.fullmatch(
+        r"(?:TBD|TODO|TBA|TBC|FIXME|N/?A|NONE|PLACEHOLDER)[.!:]?",
+        normalized,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.match(
+        r"^(?:TBD|TODO|TBA|TBC|FIXME|XXX|N/?A|PLACEHOLDER)"
+        r"(?:\s*[:\-]\s*|\s+)",
+        normalized,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.match(
+        r"^(?:template|placeholder|draft)\s*[:\-]\s*"
+        r"(?:insert|add|write|replace|update|describe|complete)\b",
+        normalized,
+        re.IGNORECASE,
+    ):
+        return True
+    if is_openspec_generated_placeholder_purpose(normalized):
+        return True
+    if re.fullmatch(
+        r"(?:<|\[)\s*(?:insert|add|write|replace(?:\s+with)?)?"
+        r"\s*(?:the\s+)?purpose(?:\s+(?:here|text|description))?\s*(?:>|\])",
+        normalized,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.fullmatch(
+        r"(?:insert|add|write|replace)\s+(?:the\s+)?purpose(?:\s+here)?[.!]?",
+        normalized,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.fullmatch(
+        r"(?:update|replace)\s+(?:the\s+)?purpose\s+after\s+archive[.!]?",
+        normalized,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+def _outside_fence_mask(lines: List[str]) -> List[bool]:
+    """Mark Markdown lines that are not inside or on a fenced-code boundary."""
+
+    outside: List[bool] = []
+    fence_character = ""
+    fence_length = 0
+    for line in lines:
+        if fence_character:
+            outside.append(False)
+            closing = re.match(
+                r"^ {{0,3}}({}+)[ \t]*$".format(
+                    re.escape(fence_character)
+                ),
+                line,
+            )
+            if closing and len(closing.group(1)) >= fence_length:
+                fence_character = ""
+                fence_length = 0
+            continue
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(?:[^`~].*)?$", line)
+        if opening:
+            marker = opening.group(1)
+            fence_character = marker[0]
+            fence_length = len(marker)
+            outside.append(False)
+            continue
+        outside.append(True)
+    return outside
+
+
 def _requirement_blocks(lines: List[str]) -> Tuple[List[Dict[str, Any]], List[str]]:
     blocks: List[Dict[str, Any]] = []
     errors: List[str] = []
+    outside = _outside_fence_mask(lines)
     positions = [
-        index for index, line in enumerate(lines) if _REQUIREMENT_RE.match(line)
+        index
+        for index, line in enumerate(lines)
+        if outside[index] and _REQUIREMENT_RE.match(line)
     ]
     for position_index, start in enumerate(positions):
         match = _REQUIREMENT_RE.match(lines[start])
@@ -47,10 +148,11 @@ def _requirement_blocks(lines: List[str]) -> Tuple[List[Dict[str, Any]], List[st
             else len(lines)
         )
         block_lines = lines[start + 1 : end]
+        block_outside = outside[start + 1 : end]
         scenario_positions = [
             index
             for index, line in enumerate(block_lines)
-            if _SCENARIO_RE.match(line)
+            if block_outside[index] and _SCENARIO_RE.match(line)
         ]
         body_end = scenario_positions[0] if scenario_positions else len(block_lines)
         body = "\n".join(block_lines[:body_end]).strip()
@@ -67,6 +169,13 @@ def _requirement_blocks(lines: List[str]) -> Tuple[List[Dict[str, Any]], List[st
             {
                 "name": name.strip(),
                 "body": body,
+                "_unfenced_body": "\n".join(
+                    line
+                    for line_index, line in enumerate(
+                        block_lines[:body_end]
+                    )
+                    if block_outside[line_index]
+                ).strip(),
                 "scenarios": scenarios,
                 "raw": normalize_markdown_block(
                     "\n".join(lines[start:end])
@@ -80,10 +189,13 @@ def parse_delta_spec(content: str) -> Dict[str, Any]:
     """Parse the four OpenSpec delta sections with duplicate diagnostics."""
 
     lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    outside = _outside_fence_mask(lines)
     section_starts: List[Tuple[int, str]] = []
     errors: List[str] = []
     seen_sections = set()
     for index, line in enumerate(lines):
+        if not outside[index]:
+            continue
         match = _DELTA_SECTION_RE.match(line)
         if not match:
             continue
@@ -107,8 +219,11 @@ def parse_delta_spec(content: str) -> Dict[str, Any]:
             else len(lines)
         )
         body_lines = lines[start + 1 : end]
+        body_outside = outside[start + 1 : end]
         if operation in {"ADDED", "MODIFIED"}:
             blocks, block_errors = _requirement_blocks(body_lines)
+            for block in blocks:
+                block.pop("_unfenced_body", None)
             result[operation].extend(blocks)
             result["errors"].extend(block_errors)
         elif operation == "REMOVED":
@@ -118,23 +233,29 @@ def parse_delta_spec(content: str) -> Dict[str, Any]:
                     "REMOVED must use Requirement blocks with Reason/Migration"
                 )
             for block in blocks:
-                reason_match = re.search(
+                reason_matches = re.findall(
                     r"(?mi)^\s*\*\*Reason\*\*:\s*(\S.*?)\s*$",
-                    block["body"],
+                    block["_unfenced_body"],
                 )
-                migration_match = re.search(
+                migration_matches = re.findall(
                     r"(?mi)^\s*\*\*Migration\*\*:\s*(\S.*?)\s*$",
-                    block["body"],
+                    block["_unfenced_body"],
                 )
+                block.pop("_unfenced_body", None)
                 block["reason"] = (
-                    reason_match.group(1) if reason_match else ""
+                    reason_matches[0] if len(reason_matches) == 1 else ""
                 )
                 block["migration"] = (
-                    migration_match.group(1) if migration_match else ""
+                    migration_matches[0]
+                    if len(migration_matches) == 1
+                    else ""
                 )
-                if not block["reason"] or not block["migration"]:
+                if (
+                    len(reason_matches) != 1
+                    or len(migration_matches) != 1
+                ):
                     block_errors.append(
-                        "REMOVED '{}' requires non-empty Reason and Migration".format(
+                        "REMOVED '{}' requires exactly one non-empty Reason and Migration before its first Scenario".format(
                             block["name"]
                         )
                     )
@@ -142,7 +263,9 @@ def parse_delta_spec(content: str) -> Dict[str, Any]:
             result["errors"].extend(block_errors)
         else:
             pending_from = None
-            for line in body_lines:
+            for line_index, line in enumerate(body_lines):
+                if not body_outside[line_index]:
+                    continue
                 from_match = _RENAME_FROM_RE.match(line)
                 to_match = _RENAME_TO_RE.match(line)
                 if from_match:
@@ -194,9 +317,13 @@ def parse_main_spec(content: str) -> Dict[str, Any]:
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
     errors: List[str] = []
+    outside = _outside_fence_mask(lines)
     title_matches = [
         match.group(1).strip()
-        for match in re.finditer(r"(?m)^#\s+(.+?)\s*$", normalized)
+        for index, line in enumerate(lines)
+        if outside[index]
+        for match in [re.match(r"^# (.+)$", line)]
+        if match
     ]
     if len(title_matches) != 1:
         errors.append("main spec must contain exactly one level-1 title")
@@ -204,7 +331,8 @@ def parse_main_spec(content: str) -> Dict[str, Any]:
     section_positions = [
         (index, match.group(1).strip())
         for index, line in enumerate(lines)
-        for match in [re.match(r"^##\s+(.+?)\s*$", line)]
+        if outside[index]
+        for match in [re.match(r"^## (.+)$", line)]
         if match
     ]
     for section_index, (start, title) in enumerate(section_positions):
@@ -240,6 +368,8 @@ def parse_main_spec(content: str) -> Dict[str, Any]:
         else []
     )
     blocks, block_errors = _requirement_blocks(requirement_lines)
+    for block in blocks:
+        block.pop("_unfenced_body", None)
     errors.extend(block_errors)
     names = [block["name"] for block in blocks]
     if len(names) != len(set(names)):

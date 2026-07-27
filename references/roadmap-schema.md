@@ -207,8 +207,10 @@ Source-correction sections must be `required` coverage linked to that capability
 
 Every non-removal operation has one same-name seed and the refinement stores its exact digest.
 REMOVED has no seed and must carry exact, non-empty `reason` and `migration` strings; its emitted
-delta block uses canonical `**Reason**:` and `**Migration**:` lines. Leading/trailing whitespace in
-any requirement identity fails before matching.
+delta block uses exactly one canonical `**Reason**:` and one `**Migration**:` line before the first
+Scenario. Structural headings and metadata count only outside properly length-matched backtick or
+tilde Markdown fences. Leading/trailing whitespace in any requirement identity fails before
+matching.
 
 Operation identities are exclusive except for the ordered chain
 `RENAMED(old→new)` + `MODIFIED(new)`. The baseline contains `old`, the rename applies first, and
@@ -225,6 +227,12 @@ For preserved outline v1, there is no summary prose to invent. The source slot d
   "op": "ADDED"
 }
 ```
+
+In historical-comparison replay, a preserved legacy v1 slot is an operation-type presence
+obligation: every declared type occurs at least once, no undeclared type occurs, and parsed
+requirement identities are unique. It does not claim an exact block count, so one ADDED slot may
+expand to multiple ADDED blocks. Native v1.2 historical entries and all revised-expansion entries
+use exact operation closure.
 
 ## Dependencies, lifecycle, and sizing
 
@@ -463,8 +471,8 @@ Every entry also has an `archive_replay` object:
 ```
 
 Strict validation recomputes every artifact content digest and the artifact-set digest before cache
-lookup, requires the exact installed OpenSpec version, materializes through the trusted no-follow
-writer, and executes:
+lookup, fingerprints the resolved OpenSpec executable by real path, device/inode, size, mtime,
+content SHA-256, and exact version, materializes through the trusted no-follow writer, and executes:
 
 1. `openspec validate --specs --strict --json`;
 2. `openspec validate <change> --strict --json`;
@@ -475,7 +483,11 @@ The archive proof requires exactly one dated archive directory, removal of the a
 byte-identical archived artifacts, exact operation totals, exact full post-state, and a closed-world
 main-spec path set. Introduced specs first expose the OpenSpec-generated TBD Purpose. Preserve that
 raw state, then replace only Purpose from the correct candidate/full-roadmap capability seed and
-record all hashes. Non-zero JSON is retained as structured failure with status codes and
+record all hashes. Purpose quality uses one predicate at outline, roadmap, live-main-spec,
+expected-state, and final-state boundaries: empty/short markers, marker-prefixed directives
+(`FIXME:`, `TODO:`, `XXX:`), template insertion text, and generated placeholders fail, while
+substantive prose that merely mentions TODO remains valid. Remediation replaces only the exact
+OpenSpec-generated placeholder family. Non-zero JSON is retained as structured failure with status codes and
 before/after workspace tree digests; the disposable workspace is rejected even if only a partial
 mutation occurred.
 
@@ -512,7 +524,10 @@ all validate.
 
 For every applicable stage gate, pass one `--gate-state` file based on
 `assets/gate-state.template.json`; each referenced file follows
-`assets/outcome-receipt.template.json`.
+`assets/outcome-receipt.template.json`. Also pass
+`--gate-trust-policy /absolute/path/outside/project/policy.json`, created from
+`assets/gate-trust-policy.template.json`. The policy is an explicit external trust root, not a file
+the project under test may author or replace.
 
 The state binds:
 
@@ -520,20 +535,35 @@ The state binds:
 - source-set digest
 - stage gate, milestone, and anchor
 - digest of exact gate requirements
+- digest of the complete sorted set of required archive paths and closed-tree digests
 - exactly one byte-addressed outcome receipt per required change
 
 Each outcome receipt binds roadmap/source/gate/change, the exact real
-`openspec/changes/archive/YYYY-MM-DD-<change>` path, and one non-empty PASS check for every
-supplemental `stage_gate.required_evidence` ID. The resolver reads receipt bytes through pinned
-no-follow descriptors, recomputes both byte and canonical digests, and rejects unknown fields.
+`openspec/changes/archive/YYYY-MM-DD-<change>` path, the same complete archive-set digest, milestone,
+and one byte-addressed evidence artifact for every supplemental `stage_gate.required_evidence` ID.
+Every check names the external verifier/producer/command, UTC observation time, and a lowercase
+40- or 64-hex Git object ID. A non-Git verifier maps its own stable revision into one of those
+content-addressed forms.
+The resolver reads receipt and evidence bytes through pinned no-follow descriptors, recomputes both
+byte and canonical digests, and rejects unknown or malformed fields.
+
+The external policy maps every required evidence ID to a unique verifier ID, absolute executable,
+lowercase executable SHA-256, fixed command identity, and bounded timeout. Resolution rehashes the
+executable before and after execution and invokes it with the exact project root, evidence path,
+check/gate/milestone, evidence digest, and archive-set digest. Only exact JSON output that binds
+those values is accepted. Self-authored PASS prose is never a trust root; missing policy, untrusted
+check IDs, executable replacement, evidence drift, or verifier disagreement fails closed.
 
 Archive authority is recomputed independently: duplicate/unexpected gate states fail; active
 predecessor changes must be absent; exactly one real non-symlink dated archive must exist; archived
 delta capability/operation sets must exactly close against the roadmap; current main specs must
 reflect ADDED/MODIFIED/REMOVED/RENAMED results; and
 `openspec validate --specs --strict --json` must pass with the fixed version. Missing state, stale
-roadmap, receipt drift, FAIL/empty evidence, operation drift, or main-spec drift returns
+roadmap, receipt/evidence drift, verifier failure, operation drift, or main-spec drift returns
 `phase_gate_precondition_failure`. The old schema-1.0 self-attestation path is disabled.
+Strict spec validation is evaluated before gate snapshots are finalized; any failure marks every
+applicable snapshot `FAIL`, so the machine result cannot report PASS while returning an overall
+gate failure.
 
 First-stage changes need no gate state. A later change needs every gate whose target stage is not
 later than its own stage.
@@ -561,17 +591,21 @@ closed on other platforms.
 The ordinary resolver first performs strict canonical validation, including zero warnings, and
 validates the executing skill provenance. It then:
 
-1. recomputes authoritative archive/outcome stage-gate receipts;
-2. checks live main-spec state, full current MODIFIED/RENAMED blocks, Scenario names, and
+1. replays source discovery and freshness;
+2. recomputes authoritative archive/outcome stage-gate receipts;
+3. checks live main-spec state, substantive Purpose, full current MODIFIED/RENAMED blocks, Scenario names, and
    requirement identities;
-3. replays source discovery and freshness;
 4. resolves exact source excerpts;
 5. emits stage-gate, summary/slot → operation → seed, and exact expected-post-state handoffs.
 
 Only while creating the initial revised root/middle/high-risk forward evidence may the caller use
 `--forward-test-bootstrap`. That mode accepts exactly one uniquely declared representative and
 permits only the expected missing selection/evidence closure. It still fails on all other errors or
-warnings, source drift, non-normative seeds, live-main-spec drift, and role mismatch. It is never
+warnings, source drift, non-normative seeds, live-main-spec drift, and role mismatch. Its output
+kind is exactly `forward-test-bootstrap-workspace` with `propose_eligible: false`; it exposes only
+evidence materialization inputs and the fixed baseline-spec → change → archive → post-spec replay,
+never ordinary `artifacts`, `operation_handoffs`, or refinement contracts. Ordinary resolution
+returns exactly `resolved-change-packet` with `propose_eligible: true`. Bootstrap output is never
 valid for ordinary propose.
 
 Any non-zero exit blocks `openspec-propose`.

@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1",
+  "schema_version": "1.2",
   "kind": "openspec-roadmap-gate-state",
   "roadmap_sha256": "<canonical full roadmap digest>",
   "source_set_digest": "<source-index digest>",
@@ -7,6 +7,7 @@
   "milestone": "p0-complete",
   "after_change": "<direct phase-edge anchor>",
   "requirements_sha256": "<canonical stage_gate.requirements digest>",
+  "archive_set_sha256": "<canonical digest of every recomputed archive path and tree digest>",
   "outcome_receipts": [
     {
       "change": "<every required predecessor change>",

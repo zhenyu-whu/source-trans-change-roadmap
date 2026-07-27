@@ -2,13 +2,15 @@
 """Fail closed on source drift, then materialize exact source excerpts for one change."""
 
 import argparse
+import copy
 import hashlib
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from index_sources import (
@@ -16,7 +18,11 @@ from index_sources import (
     discover_from_descriptors,
     resolve_portable_path,
 )
-from openspec_delta import parse_delta_spec, parse_main_spec
+from openspec_delta import (
+    is_placeholder_purpose,
+    parse_delta_spec,
+    parse_main_spec,
+)
 from openspec_runtime import OpenSpecExecutionError, run_openspec_json
 from validate_roadmap import (
     _canonical_digest,
@@ -230,6 +236,7 @@ def _resolve_main_specs(
         actual_sha: Optional[str] = None
         headings: List[str] = []
         requirements: List[Dict[str, Any]] = []
+        purpose: Optional[str] = None
         if exists:
             try:
                 raw = path.read_bytes()
@@ -240,6 +247,7 @@ def _resolve_main_specs(
                     for requirement in parsed_main["requirements"]
                 ]
                 requirements = parsed_main["requirements"]
+                purpose = parsed_main["purpose"]
                 if parsed_main["errors"]:
                     failures.append(
                         {
@@ -247,6 +255,18 @@ def _resolve_main_specs(
                             "capability": capability_id,
                             "path": relative_path,
                             "message": "; ".join(parsed_main["errors"]),
+                        }
+                    )
+                elif is_placeholder_purpose(purpose):
+                    failures.append(
+                        {
+                            "code": "placeholder-main-spec-purpose",
+                            "capability": capability_id,
+                            "path": relative_path,
+                            "message": (
+                                "live main spec Purpose is empty, abbreviated, "
+                                "or still a placeholder"
+                            ),
                         }
                     )
             except (OSError, UnicodeError) as error:
@@ -266,6 +286,7 @@ def _resolve_main_specs(
             "expected_state": expected["state"],
             "actual_state": actual_state,
             "sha256": actual_sha,
+            "purpose": purpose,
             "requirement_headings": headings,
             "requirements": requirements,
         }
@@ -312,6 +333,11 @@ def _resolve_main_specs(
                 )
             continue
         heading_set = set(headings)
+        rename_sources_by_target = {
+            operation["to"]: operation["from"]
+            for operation in impact["requirement_ops"]
+            if operation.get("op") == "RENAMED"
+        }
         for operation in impact["requirement_ops"]:
             op = operation["op"]
             if op == "RENAMED":
@@ -338,14 +364,24 @@ def _resolve_main_specs(
                             "message": "ADDED targets must not already exist in live main specs",
                         }
                     )
-                if op in {"MODIFIED", "REMOVED"} and requirement not in heading_set:
+                base_requirement = (
+                    rename_sources_by_target.get(requirement, requirement)
+                    if op == "MODIFIED"
+                    else requirement
+                )
+                if (
+                    op in {"MODIFIED", "REMOVED"}
+                    and base_requirement not in heading_set
+                ):
                     failures.append(
                         {
                             "code": "requirement-base-missing",
                             "capability": capability_id,
                             "path": relative_path,
-                            "requirement": requirement,
-                            "message": "{} targets must exist in live main specs".format(op),
+                            "requirement": base_requirement,
+                            "message": "{} baseline '{}' must exist in live main specs".format(
+                                op, base_requirement
+                            ),
                         }
                     )
     return snapshots, failures
@@ -512,6 +548,354 @@ def _read_safe_project_file(
             os.close(current_fd)
         if root_fd is not None:
             os.close(root_fd)
+
+
+def _safe_directory_digest(
+    root: Path, directory: Path
+) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+    records = []
+    failures: List[Dict[str, Any]] = []
+    try:
+        entries = sorted(directory.rglob("*"))
+    except OSError as error:
+        return None, [
+            {
+                "code": "archive-tree-unreadable",
+                "path": str(directory),
+                "message": str(error),
+            }
+        ]
+    for entry in entries:
+        relative = str(entry.relative_to(root))
+        try:
+            metadata = entry.lstat()
+        except OSError as error:
+            failures.append(
+                {
+                    "code": "archive-tree-unreadable",
+                    "path": relative,
+                    "message": str(error),
+                }
+            )
+            continue
+        if stat.S_ISLNK(metadata.st_mode):
+            failures.append(
+                {
+                    "code": "unsafe-archive-tree-entry",
+                    "path": relative,
+                    "message": "archive trees cannot contain symlinks",
+                }
+            )
+        elif stat.S_ISDIR(metadata.st_mode):
+            records.append(
+                {"path": relative, "kind": "directory"}
+            )
+        elif stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+            raw, error = _read_safe_project_file(root, relative)
+            if error is not None or raw is None:
+                failures.append(
+                    {
+                        "code": "archive-tree-unreadable",
+                        "path": relative,
+                        "message": error,
+                    }
+                )
+            else:
+                records.append(
+                    {
+                        "path": relative,
+                        "kind": "file",
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                    }
+                )
+        else:
+            failures.append(
+                {
+                    "code": "unsafe-archive-tree-entry",
+                    "path": relative,
+                    "message": "archive entries must be directories or single-link regular files",
+                }
+            )
+    return (
+        _canonical_digest(records) if not failures else None,
+        failures,
+    )
+
+
+def _read_external_trust_policy(
+    root: Path, policy_path: Optional[Path]
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    if policy_path is None:
+        return None, [
+            {
+                "code": "gate-trust-policy-missing",
+                "message": "supplemental outcome checks require an explicit external trust policy",
+            }
+        ]
+    lexical_absolute = Path(os.path.abspath(os.fspath(policy_path)))
+    absolute = Path(os.path.realpath(str(lexical_absolute)))
+    root_absolute = Path(os.path.realpath(os.fspath(root)))
+    try:
+        if os.path.commonpath(
+            [str(root_absolute), str(absolute)]
+        ) == str(root_absolute):
+            return None, [
+                {
+                    "code": "gate-trust-policy-inside-project",
+                    "path": str(absolute),
+                    "message": "gate trust policy must be selected from outside the project root",
+                }
+            ]
+    except ValueError:
+        pass
+    try:
+        lexical_metadata = lexical_absolute.lstat()
+        if stat.S_ISLNK(lexical_metadata.st_mode):
+            raise ValueError("policy path itself cannot be a symlink")
+        metadata = absolute.lstat()
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+        ):
+            raise ValueError(
+                "policy must be a non-symlink single-link regular file"
+            )
+        file_fd = os.open(
+            absolute,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            opened = os.fstat(file_fd)
+            if (
+                opened.st_dev != metadata.st_dev
+                or opened.st_ino != metadata.st_ino
+                or opened.st_nlink != 1
+            ):
+                raise ValueError("policy changed while opening")
+            chunks = []
+            while True:
+                chunk = os.read(file_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            os.close(file_fd)
+        policy = json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError) as error:
+        return None, [
+            {
+                "code": "gate-trust-policy-unreadable",
+                "path": str(absolute),
+                "message": str(error),
+            }
+        ]
+    if (
+        not isinstance(policy, dict)
+        or set(policy) != {"schema_version", "kind", "verifiers"}
+        or policy.get("schema_version") != "1.0"
+        or policy.get("kind") != "openspec-gate-trust-policy"
+        or not isinstance(policy.get("verifiers"), list)
+    ):
+        return None, [
+            {
+                "code": "gate-trust-policy-schema",
+                "path": str(absolute),
+                "message": "trust policy must exactly match schema 1.0",
+            }
+        ]
+    return policy, []
+
+
+def _external_executable_sha256(path: Path) -> str:
+    if not path.is_absolute():
+        raise ValueError("verifier executable path must be absolute")
+    metadata = path.lstat()
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+    ):
+        raise ValueError(
+            "verifier executable must be a non-symlink single-link regular file"
+        )
+    file_fd = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+    )
+    digest = hashlib.sha256()
+    try:
+        opened = os.fstat(file_fd)
+        if (
+            opened.st_dev != metadata.st_dev
+            or opened.st_ino != metadata.st_ino
+            or opened.st_nlink != 1
+        ):
+            raise ValueError("verifier executable changed while opening")
+        while True:
+            chunk = os.read(file_fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    finally:
+        os.close(file_fd)
+    return digest.hexdigest()
+
+
+def _run_gate_verifier(
+    root: Path,
+    gate: Dict[str, Any],
+    check: Any,
+    verifier: Any,
+    archive_set_sha256: str,
+) -> Optional[str]:
+    expected_verifier_fields = {
+        "id",
+        "check_id",
+        "executable",
+        "executable_sha256",
+        "command",
+        "timeout_seconds",
+    }
+    if (
+        not isinstance(verifier, dict)
+        or set(verifier) != expected_verifier_fields
+    ):
+        return "verifier policy fields are invalid"
+    if (
+        not isinstance(verifier.get("id"), str)
+        or not verifier["id"]
+        or not isinstance(verifier.get("check_id"), str)
+        or not verifier["check_id"]
+        or not isinstance(verifier.get("executable"), str)
+        or not verifier["executable"]
+        or not isinstance(verifier.get("executable_sha256"), str)
+        or re.fullmatch(
+            r"[0-9a-f]{64}", verifier["executable_sha256"]
+        )
+        is None
+        or not isinstance(verifier.get("command"), str)
+        or not verifier["command"]
+        or isinstance(verifier.get("timeout_seconds"), bool)
+        or not isinstance(verifier.get("timeout_seconds"), int)
+        or not 1 <= verifier["timeout_seconds"] <= 120
+    ):
+        return "verifier policy field types or values are invalid"
+    expected_check_fields = {
+        "id",
+        "verifier",
+        "evidence_path",
+        "evidence_sha256",
+        "subject",
+        "producer",
+        "command",
+        "observed_at",
+        "commit",
+    }
+    if not isinstance(check, dict) or set(check) != expected_check_fields:
+        return "outcome check fields are invalid"
+    string_fields = expected_check_fields
+    if any(
+        not isinstance(check.get(field), str) or not check[field]
+        for field in string_fields
+    ):
+        return "outcome check fields must be non-empty strings"
+    evidence_path = check["evidence_path"]
+    portable_path = PurePosixPath(evidence_path)
+    if (
+        "\\" in evidence_path
+        or portable_path.is_absolute()
+        or any(part in {"", ".", ".."} for part in evidence_path.split("/"))
+        or str(portable_path) != evidence_path
+    ):
+        return "evidence_path must be a normalized portable project-relative path"
+    if re.fullmatch(r"[0-9a-f]{64}", check["evidence_sha256"]) is None:
+        return "evidence_sha256 must be a lowercase SHA-256 digest"
+    if (
+        check["id"] != verifier["check_id"]
+        or check["verifier"] != verifier["id"]
+        or check["producer"] != verifier["id"]
+        or check["command"] != verifier["command"]
+        or check["subject"] != gate.get("milestone")
+        or re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
+            check["observed_at"],
+        )
+        is None
+        or re.fullmatch(
+            r"(?:[0-9a-f]{40}|[0-9a-f]{64})", check["commit"]
+        )
+        is None
+    ):
+        return "outcome check metadata does not match the trusted verifier/gate"
+    executable = Path(verifier["executable"])
+    try:
+        actual_executable_sha = _external_executable_sha256(executable)
+    except (OSError, ValueError) as error:
+        return str(error)
+    if actual_executable_sha != verifier["executable_sha256"]:
+        return "verifier executable digest differs from external trust policy"
+    evidence_bytes, error = _read_safe_project_file(
+        root, evidence_path
+    )
+    if error is not None or evidence_bytes is None:
+        return "evidence artifact is unreadable: {}".format(error)
+    evidence_sha = hashlib.sha256(evidence_bytes).hexdigest()
+    if evidence_sha != check["evidence_sha256"]:
+        return "evidence artifact digest differs from the receipt"
+    timeout = verifier["timeout_seconds"]
+    arguments = [
+        str(executable),
+        "--root",
+        str(root),
+        "--evidence",
+        str(root / evidence_path),
+        "--check-id",
+        check["id"],
+        "--gate",
+        gate["id"],
+        "--milestone",
+        gate["milestone"],
+        "--archive-set-sha256",
+        archive_set_sha256,
+        "--evidence-sha256",
+        evidence_sha,
+    ]
+    try:
+        process = subprocess.run(
+            arguments,
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+            env={**os.environ, "NO_COLOR": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return "trusted verifier execution failed: {}".format(error)
+    try:
+        after_executable_sha = _external_executable_sha256(executable)
+    except (OSError, ValueError) as error:
+        return "verifier executable cannot be rechecked: {}".format(error)
+    if after_executable_sha != actual_executable_sha:
+        return "verifier executable changed during execution"
+    if process.returncode != 0 or process.stderr:
+        return "trusted verifier returned nonzero or stderr"
+    try:
+        result = json.loads(process.stdout.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        return "trusted verifier output is invalid JSON: {}".format(error)
+    expected_result = {
+        "valid": True,
+        "verifier_id": verifier["id"],
+        "check_id": check["id"],
+        "subject": gate["milestone"],
+        "evidence_sha256": evidence_sha,
+        "archive_set_sha256": archive_set_sha256,
+    }
+    if result != expected_result:
+        return "trusted verifier output does not bind the exact evidence and archive set"
+    return None
 
 
 def _archived_change_directory(
@@ -809,6 +1193,7 @@ def _resolve_authoritative_phase_gates(
     roadmap: Dict[str, Any],
     change: Dict[str, Any],
     gate_states: Optional[List[Dict[str, Any]]],
+    gate_trust_policy_path: Optional[Path],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     stage_positions = {
         stage: index
@@ -824,6 +1209,36 @@ def _resolve_authoritative_phase_gates(
     if not applicable:
         return [], []
     failures: List[Dict[str, Any]] = []
+    strict_spec_failure: Optional[str] = None
+    try:
+        strict_specs = run_openspec_json(
+            root,
+            ["validate", "--specs", "--strict", "--json"],
+            str(roadmap.get("openspec", {}).get("version", "")),
+        )
+    except OpenSpecExecutionError as error:
+        strict_spec_failure = str(error)
+    else:
+        if strict_specs["report"].get("summary", {}).get(
+            "totals", {}
+        ).get("failed") != 0:
+            strict_spec_failure = (
+                "strict main-spec validation reported failures"
+            )
+    trust_policy, trust_failures = _read_external_trust_policy(
+        root, gate_trust_policy_path
+    )
+    verifier_entries = (
+        trust_policy.get("verifiers", [])
+        if isinstance(trust_policy, dict)
+        else []
+    )
+    trusted_verifiers = {
+        verifier.get("check_id"): verifier
+        for verifier in verifier_entries
+        if isinstance(verifier, dict)
+        and isinstance(verifier.get("check_id"), str)
+    }
     applicable_ids = {gate["id"] for gate in applicable}
     states_by_gate: Dict[str, Dict[str, Any]] = {}
     for state_index, state in enumerate(gate_states or []):
@@ -867,6 +1282,26 @@ def _resolve_authoritative_phase_gates(
     for gate in applicable:
         gate_id = gate["id"]
         gate_failures_before = len(failures)
+        if strict_spec_failure is not None:
+            failures.append(
+                {
+                    "code": "authoritative-spec-validation-failed",
+                    "stage_gate_id": gate_id,
+                    "message": strict_spec_failure,
+                }
+            )
+        for trust_failure in trust_failures:
+            failures.append(
+                {**trust_failure, "stage_gate_id": gate_id}
+            )
+        if len(trusted_verifiers) != len(verifier_entries):
+            failures.append(
+                {
+                    "code": "gate-trust-policy-verifier-closure",
+                    "stage_gate_id": gate_id,
+                    "message": "trust policy verifier check IDs must be unique non-empty strings",
+                }
+            )
         state = states_by_gate.get(gate_id)
         if state is None:
             failures.append(
@@ -889,6 +1324,7 @@ def _resolve_authoritative_phase_gates(
             "milestone",
             "after_change",
             "requirements_sha256",
+            "archive_set_sha256",
             "outcome_receipts",
             "gate_state_sha256",
         }
@@ -897,11 +1333,11 @@ def _resolve_authoritative_phase_gates(
                 {
                     "code": "gate-state-fields",
                     "stage_gate_id": gate_id,
-                    "message": "gate state fields must exactly match schema 1.1",
+                    "message": "gate state fields must exactly match schema 1.2",
                 }
             )
         bindings = {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "kind": "openspec-roadmap-gate-state",
             "roadmap_sha256": roadmap_digest,
             "source_set_digest": roadmap["source_set_digest"],
@@ -963,7 +1399,8 @@ def _resolve_authoritative_phase_gates(
                     "message": "receipts must exactly cover every archived requirement change",
                 }
             )
-        receipt_snapshots = []
+        archived_by_change: Dict[str, Path] = {}
+        archive_records = []
         for required_change in sorted(required_changes):
             archived, archive_failures = _archived_change_directory(
                 root, required_change
@@ -971,13 +1408,60 @@ def _resolve_authoritative_phase_gates(
             for failure in archive_failures:
                 failure["stage_gate_id"] = gate_id
             failures.extend(archive_failures)
-            if archived is not None:
-                sync_failures = _verify_archived_sync(
-                    root, changes[required_change], archived
+            if archived is None:
+                continue
+            archived_by_change[required_change] = archived
+            sync_failures = _verify_archived_sync(
+                root, changes[required_change], archived
+            )
+            for failure in sync_failures:
+                failure["stage_gate_id"] = gate_id
+            failures.extend(sync_failures)
+            tree_sha, tree_failures = _safe_directory_digest(
+                root, archived
+            )
+            for failure in tree_failures:
+                failure["stage_gate_id"] = gate_id
+                failure["change"] = required_change
+            failures.extend(tree_failures)
+            if tree_sha is not None:
+                archive_records.append(
+                    {
+                        "change": required_change,
+                        "archive_path": str(archived.relative_to(root)),
+                        "tree_sha256": tree_sha,
+                    }
                 )
-                for failure in sync_failures:
-                    failure["stage_gate_id"] = gate_id
-                failures.extend(sync_failures)
+        archive_set_sha256 = _canonical_digest(archive_records)
+        if (
+            len(archive_records) != len(required_changes)
+            or state.get("archive_set_sha256")
+            != archive_set_sha256
+        ):
+            failures.append(
+                {
+                    "code": "gate-archive-set-binding-mismatch",
+                    "stage_gate_id": gate_id,
+                    "expected": archive_set_sha256,
+                    "actual": state.get("archive_set_sha256"),
+                    "message": "gate state must bind the complete recomputed archive set",
+                }
+            )
+        expected_checks = gate["required_evidence"]
+        if set(expected_checks) - set(trusted_verifiers):
+            failures.append(
+                {
+                    "code": "gate-trusted-verifier-missing",
+                    "stage_gate_id": gate_id,
+                    "message": "external trust policy lacks verifiers for {}".format(
+                        sorted(set(expected_checks) - set(trusted_verifiers))
+                    ),
+                }
+            )
+
+        receipt_snapshots = []
+        for required_change in sorted(required_changes):
+            archived = archived_by_change.get(required_change)
             reference = refs_by_change.get(required_change)
             if not isinstance(reference, dict) or set(reference) != {
                 "change",
@@ -1036,8 +1520,10 @@ def _resolve_authoritative_phase_gates(
                 "roadmap_sha256",
                 "source_set_digest",
                 "stage_gate_id",
+                "milestone",
                 "change",
                 "archive_path",
+                "archive_set_sha256",
                 "checks",
                 "receipt_sha256",
             }
@@ -1049,7 +1535,7 @@ def _resolve_authoritative_phase_gates(
                         "code": "gate-receipt-fields",
                         "stage_gate_id": gate_id,
                         "change": required_change,
-                        "message": "receipt fields must exactly match schema 1.0",
+                        "message": "receipt fields must exactly match verifier-backed schema 1.1",
                     }
                 )
                 continue
@@ -1059,13 +1545,15 @@ def _resolve_authoritative_phase_gates(
                 else None
             )
             receipt_bindings = {
-                "schema_version": "1.0",
+                "schema_version": "1.1",
                 "kind": "openspec-outcome-receipt",
                 "roadmap_sha256": roadmap_digest,
                 "source_set_digest": roadmap["source_set_digest"],
                 "stage_gate_id": gate_id,
+                "milestone": gate["milestone"],
                 "change": required_change,
                 "archive_path": expected_archive_path,
+                "archive_set_sha256": archive_set_sha256,
             }
             for key, expected in receipt_bindings.items():
                 if receipt.get(key) != expected:
@@ -1092,7 +1580,6 @@ def _resolve_authoritative_phase_gates(
                     }
                 )
             checks = receipt.get("checks")
-            expected_checks = gate["required_evidence"]
             if not isinstance(checks, list):
                 checks = []
             check_ids = [
@@ -1113,19 +1600,35 @@ def _resolve_authoritative_phase_gates(
                     }
                 )
             for check in checks:
-                if (
-                    not isinstance(check, dict)
-                    or set(check) != {"id", "status", "evidence"}
-                    or check.get("status") != "PASS"
-                    or not isinstance(check.get("evidence"), str)
-                    or not check["evidence"].strip()
-                ):
+                verifier = (
+                    trusted_verifiers.get(check.get("id"))
+                    if isinstance(check, dict)
+                    else None
+                )
+                if not isinstance(verifier, dict):
+                    failures.append(
+                        {
+                            "code": "gate-receipt-check-untrusted",
+                            "stage_gate_id": gate_id,
+                            "change": required_change,
+                            "message": "supplemental outcome check has no externally trusted verifier",
+                        }
+                    )
+                    continue
+                verifier_error = _run_gate_verifier(
+                    root,
+                    gate,
+                    check,
+                    verifier,
+                    archive_set_sha256,
+                )
+                if verifier_error is not None:
                     failures.append(
                         {
                             "code": "gate-receipt-check-failed",
                             "stage_gate_id": gate_id,
                             "change": required_change,
-                            "message": "every supplemental outcome check needs PASS and non-empty evidence",
+                            "message": verifier_error,
                         }
                     )
             receipt_snapshots.append(
@@ -1133,12 +1636,17 @@ def _resolve_authoritative_phase_gates(
                     "change": required_change,
                     "archive_path": expected_archive_path,
                     "receipt_sha256": reference.get("sha256"),
+                    "archive_set_sha256": archive_set_sha256,
+                    "verified_checks": check_ids,
                 }
             )
         snapshots.append(
             {
                 "stage_gate_id": gate_id,
                 "milestone": gate["milestone"],
+                "after_change": gate["after_change"],
+                "requirements": copy.deepcopy(gate["requirements"]),
+                "archive_set_sha256": archive_set_sha256,
                 "status": (
                     "PASS"
                     if len(failures) == gate_failures_before
@@ -1147,29 +1655,6 @@ def _resolve_authoritative_phase_gates(
                 "outcome_receipts": receipt_snapshots,
             }
         )
-    try:
-        strict_specs = run_openspec_json(
-            root,
-            ["validate", "--specs", "--strict", "--json"],
-            str(roadmap.get("openspec", {}).get("version", "")),
-        )
-    except OpenSpecExecutionError as error:
-        failures.append(
-            {
-                "code": "authoritative-spec-validation-failed",
-                "message": str(error),
-            }
-        )
-    else:
-        if strict_specs["report"].get("summary", {}).get(
-            "totals", {}
-        ).get("failed") != 0:
-            failures.append(
-                {
-                    "code": "authoritative-spec-validation-failed",
-                    "message": "strict main-spec validation reported failures",
-                }
-            )
     return snapshots, failures
 
 
@@ -1656,6 +2141,7 @@ def resolve(
     change_name: str,
     gate_states: Optional[List[Dict[str, Any]]] = None,
     bootstrap_forward_test: bool = False,
+    gate_trust_policy_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     change = next(
         (
@@ -1695,7 +2181,11 @@ def resolve(
         ([], [])
         if bootstrap_forward_test
         else _resolve_authoritative_phase_gates(
-            root.resolve(), roadmap, change, gate_states
+            root.resolve(),
+            roadmap,
+            change,
+            gate_states,
+            gate_trust_policy_path,
         )
     )
     if phase_gate_failures:
@@ -1788,6 +2278,50 @@ def resolve(
             current_documents,
         ),
     }
+    if bootstrap_forward_test:
+        return {
+            "ok": True,
+            "kind": "forward-test-bootstrap-workspace",
+            "mode": "forward-test-bootstrap",
+            "propose_eligible": False,
+            "change": change_name,
+            "intent": change["intent"],
+            "source_set_digest": source_index["source_set_digest"],
+            "warnings": source_index.get("warnings", []),
+            "main_specs_snapshot": main_specs_snapshot,
+            "phase_gate_snapshot": [],
+            "dependency_gates": change["depends_on"],
+            "capability_impacts": change["capability_impacts"],
+            "evidence_materialization": {
+                "roles": [
+                    role
+                    for role in change.get("forward_test_roles", [])
+                    if role in {"root", "middle", "high-risk"}
+                ],
+                "expansion_binding": revised_expansion_binding(
+                    roadmap, change
+                ),
+                "purpose_remediation_required": [
+                    impact["capability"]
+                    for impact in change.get("capability_impacts", [])
+                    if impact.get("capability_effect") == "introduce"
+                ],
+                "source_inputs": {
+                    "intent_evidence": proposal,
+                    "behavior_evidence": specs,
+                    "technical_constraint_evidence": design,
+                    "acceptance_evidence": tasks,
+                },
+                "fixed_replay_commands": [
+                    "openspec validate --specs --strict --json",
+                    "openspec validate {} --strict --json".format(
+                        change_name
+                    ),
+                    "openspec archive {} -y --json".format(change_name),
+                    "openspec validate --specs --strict --json",
+                ],
+            },
+        }
     seeds_by_capability: Dict[str, Dict[str, Dict[str, Any]]] = {
         spec["capability"]: {
             seed["name"]: seed
@@ -1859,11 +2393,22 @@ def resolve(
             requirement["name"]: requirement
             for requirement in snapshot.get("requirements", [])
         }
+        rename_sources_by_target = {
+            operation["to"]: operation["from"]
+            for operation in impact.get("requirement_ops", [])
+            if operation.get("op") == "RENAMED"
+        }
         for operation in impact.get("requirement_ops", []):
             op_name = operation["op"]
             current_name = (
                 operation.get("from")
                 if op_name == "RENAMED"
+                else rename_sources_by_target.get(
+                    operation.get("requirement")
+                )
+                if op_name == "MODIFIED"
+                and operation.get("requirement")
+                in rename_sources_by_target
                 else operation.get("requirement")
             )
             target_name = operation_target(operation)
@@ -1895,6 +2440,17 @@ def resolve(
                     "state_before": snapshot.get("actual_state"),
                     "purpose_seed": purpose_seeds.get(capability),
                     "operation": operation,
+                    "base_requirement": current_name,
+                    "rename_then_modify": (
+                        {
+                            "from": current_name,
+                            "to": operation.get("requirement"),
+                        }
+                        if op_name == "MODIFIED"
+                        and operation.get("requirement")
+                        in rename_sources_by_target
+                        else None
+                    ),
                     "current_requirement_block": (
                         current.get("raw")
                         if op_name in {"MODIFIED", "RENAMED"}
@@ -1923,11 +2479,8 @@ def resolve(
     payload = {
         "ok": True,
         "kind": "resolved-change-packet",
-        "mode": (
-            "forward-test-bootstrap"
-            if bootstrap_forward_test
-            else "propose"
-        ),
+        "mode": "propose",
+        "propose_eligible": True,
         "change": change_name,
         "intent": change["intent"],
         "source_set_digest": source_index["source_set_digest"],
@@ -1946,22 +2499,6 @@ def resolve(
             "tasks": tasks,
         },
     }
-    if bootstrap_forward_test:
-        payload["forward_test_bootstrap"] = {
-            "roles": [
-                role
-                for role in change.get("forward_test_roles", [])
-                if role in {"root", "middle", "high-risk"}
-            ],
-            "expansion_binding": revised_expansion_binding(
-                roadmap, change
-            ),
-            "purpose_remediation_required": [
-                impact["capability"]
-                for impact in change.get("capability_impacts", [])
-                if impact.get("capability_effect") == "introduce"
-            ],
-        }
     return payload
 
 
@@ -2048,6 +2585,146 @@ def as_markdown(payload: Dict[str, Any]) -> str:
         for failure in payload.get("failures", []):
             lines.append("- `{}`: {}".format(failure["code"], failure["message"]))
         lines.append("")
+        return "\n".join(lines)
+
+    if payload.get("kind") == "forward-test-bootstrap-workspace":
+        materialization = payload["evidence_materialization"]
+        source_inputs = materialization["source_inputs"]
+        lines = [
+            "# Forward-test Evidence Bootstrap Workspace: `{}`".format(
+                payload["change"]
+            ),
+            "",
+            "- Freshness: **PASS**",
+            "- Mode: `forward-test-bootstrap`",
+            "- Propose eligible: **false**",
+            "- Source set: `{}`".format(payload["source_set_digest"]),
+            "",
+            (
+                "This is an evidence-materialization workspace, not a resolved "
+                "change packet. It cannot be handed to `$openspec-propose`."
+            ),
+            "",
+            "## Representative binding",
+            "",
+            "- Roles: {}".format(
+                ", ".join(materialization["roles"]) or "None"
+            ),
+            "- Expansion binding: `{}`".format(
+                materialization["expansion_binding"]
+            ),
+            "- Purpose remediation: {}".format(
+                ", ".join(
+                    materialization["purpose_remediation_required"]
+                )
+                or "None"
+            ),
+            "",
+            "## Capability operation inputs",
+            "",
+        ]
+        for impact in payload["capability_impacts"]:
+            operations = []
+            for operation in impact.get("requirement_ops", []):
+                if operation["op"] == "RENAMED":
+                    operations.append(
+                        "RENAMED({}→{})".format(
+                            operation["from"], operation["to"]
+                        )
+                    )
+                else:
+                    operations.append(
+                        "{}({})".format(
+                            operation["op"],
+                            operation.get("requirement", ""),
+                        )
+                    )
+            lines.append(
+                "- `{}`: {}".format(
+                    impact["capability"], ", ".join(operations)
+                )
+            )
+        lines.extend(["", "## Bound evidence sources", ""])
+        intent_evidence = source_inputs["intent_evidence"]
+        lines.extend(
+            ["### Intent evidence", ""]
+            + [
+                "- {}".format(directive)
+                for directive in intent_evidence["directives"]
+            ]
+            + [""]
+        )
+        lines.extend(
+            _source_contract_markdown(
+                intent_evidence["source_contract"]
+            )
+        )
+        for behavior in source_inputs["behavior_evidence"]:
+            lines.extend(
+                [
+                    "### Behavior evidence for `{}`".format(
+                        behavior["capability"]
+                    ),
+                    "",
+                ]
+            )
+            for seed in behavior["requirement_seeds"]:
+                lines.extend(
+                    [
+                        "- **{}**: {}".format(
+                            seed["name"], seed["behavior"]
+                        ),
+                        "  - Scenarios: {}".format(
+                            "; ".join(seed["scenario_obligations"])
+                        ),
+                        "",
+                    ]
+                )
+                for source in seed["sources"]:
+                    lines.extend(_source_markdown(source))
+            lines.extend(
+                _source_contract_markdown(behavior["source_contract"])
+            )
+        for title, key in (
+            (
+                "Technical-constraint evidence",
+                "technical_constraint_evidence",
+            ),
+            ("Acceptance evidence", "acceptance_evidence"),
+        ):
+            evidence = source_inputs[key]
+            lines.extend(["### {}".format(title), ""])
+            lines.extend(
+                [
+                    "- {}".format(directive)
+                    for directive in evidence["directives"]
+                ]
+                or ["- None"]
+            )
+            lines.append("")
+            lines.extend(
+                _source_contract_markdown(evidence["source_contract"])
+            )
+        lines.extend(["## Fixed replay", ""])
+        for command in materialization["fixed_replay_commands"]:
+            lines.append("- `{}`".format(command))
+        lines.extend(
+            [
+                "",
+                "## Next action",
+                "",
+                (
+                    "Materialize only this representative's disposable "
+                    "forward-test workspace, run the fixed replay, and seal "
+                    "the evidence digests."
+                ),
+                (
+                    "Do not invoke propose from bootstrap mode; rerun ordinary "
+                    "resolution after strict roadmap closure."
+                ),
+                "",
+            ]
+        )
         return "\n".join(lines)
 
     lines: List[str] = [
@@ -2141,6 +2818,9 @@ def as_markdown(payload: Dict[str, Any]) -> str:
                 "- State before: `{}`".format(
                     handoff.get("state_before") or "unknown"
                 ),
+                "- Live base requirement: `{}`".format(
+                    handoff.get("base_requirement") or "None"
+                ),
                 "- Capability Purpose seed: {}".format(
                     handoff.get("purpose_seed") or "None"
                 ),
@@ -2155,6 +2835,13 @@ def as_markdown(payload: Dict[str, Any]) -> str:
                 ),
             ]
         )
+        if handoff.get("rename_then_modify"):
+            chain = handoff["rename_then_modify"]
+            lines.append(
+                "- Ordered chain: `RENAMED({}→{})` then `MODIFIED({})`".format(
+                    chain["from"], chain["to"], chain["to"]
+                )
+            )
         if op_name == "REMOVED":
             lines.extend(
                 [
@@ -2227,26 +2914,15 @@ def as_markdown(payload: Dict[str, Any]) -> str:
     lines.extend(["- {}".format(item) for item in tasks["directives"]] or ["- None"])
     lines.extend(["", "## 4. Task source contract", ""])
     lines.extend(_source_contract_markdown(tasks["source_contract"]))
-    if payload["mode"] == "forward-test-bootstrap":
-        lines.extend(
-            [
-                "## Next action",
-                "",
-                "Materialize only this declared representative's synthetic forward-test workspace, run the fixed strict validate/archive/post-validate replay, and seal the evidence digests.",
-                "Do not invoke propose from bootstrap mode; rerun ordinary resolution after the canonical roadmap reaches strict zero-warning closure.",
-                "",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "## Next action",
-                "",
-                "Invoke `$openspec-propose` using the exact change and capability mapping above.",
-                "After generation, run strict OpenSpec validation and compare every artifact with these sources.",
-                "",
-            ]
-        )
+    lines.extend(
+        [
+            "## Next action",
+            "",
+            "Invoke `$openspec-propose` using the exact change and capability mapping above.",
+            "After generation, run strict OpenSpec validation and compare every artifact with these sources.",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -2270,6 +2946,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="Repeat for each applicable stage-gate state JSON file.",
     )
+    parser.add_argument(
+        "--gate-trust-policy",
+        help=(
+            "Absolute path outside the project root to the independently "
+            "selected verifier trust policy required by stage gates."
+        ),
+    )
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
     parser.add_argument("--output")
     args = parser.parse_args(argv)
@@ -2282,6 +2965,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.change,
             [load_json(Path(path)) for path in args.gate_state],
             bootstrap_forward_test=args.forward_test_bootstrap,
+            gate_trust_policy_path=(
+                Path(args.gate_trust_policy)
+                if args.gate_trust_policy
+                else None
+            ),
         )
         rendered = (
             json.dumps(payload, ensure_ascii=False, indent=2)

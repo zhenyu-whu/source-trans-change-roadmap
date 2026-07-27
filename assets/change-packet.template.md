@@ -21,8 +21,11 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
 - Milestone: `<from-stage milestone>` with every required change/gate
 - Anchor/path: `<this change> → ... → <after-change>`
 - Resolver receipt: `--gate-state <stage-gate-id>.json`
+- External verifier policy:
+  `--gate-trust-policy /absolute/path/outside/project/gate-trust-policy.json`
 - Authority: every predecessor change is absent from active changes, present exactly once under
-  `openspec/changes/archive/YYYY-MM-DD-<change>`, and bound to an outcome receipt
+  `openspec/changes/archive/YYYY-MM-DD-<change>`, bound into the complete archive-set digest, and
+  verified from byte-addressed evidence by a content-pinned external executable
 
 ## Capability impacts
 
@@ -32,6 +35,8 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
 - Requirement ops: `<ADDED|MODIFIED|REMOVED|RENAMED>` with exact target names
 - Seed mapping: every ADDED/MODIFIED/RENAMED.to target has one same-name seed; REMOVED has none
 - Removal contract: every REMOVED block carries exact non-empty `Reason` and `Migration`
+- Markdown structure: headings and REMOVED metadata count only outside length-matched backtick or
+  tilde fences; Reason/Migration each occur exactly once before the first Scenario
 - Rename migration: `<required migration constraint for RENAMED>`
 - Identity gate: no base/target identity is claimed by two operations; rename from/to differ;
   the one legal chain is `RENAMED(old→new)` followed by `MODIFIED(new)`
@@ -101,3 +106,5 @@ python3 scripts/resolve_packet.py \
 
 This mode is not a propose bypass: it rejects non-representatives, source drift, live-main-spec
 drift, and every warning outside the intentionally incomplete selection-evidence closure.
+Its output must be `kind: forward-test-bootstrap-workspace` with `propose_eligible: false` and no
+ordinary artifacts/handoffs. Only ordinary `resolved-change-packet` output is propose-eligible.

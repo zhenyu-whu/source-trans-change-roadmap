@@ -23,6 +23,9 @@ Use:
 - Lowercase kebab-case.
 - One focused responsibility that remains meaningful across releases.
 - Explicit included and excluded behavior.
+- A substantive Purpose. Reject empty/abbreviated marker values, marker-prefixed directives such as
+  `FIXME:`/`TODO:`/`XXX:`, template insertion text, angle-bracket placeholders, and the generated
+  archive placeholder. Do not reject substantive prose merely because it mentions TODO.
 - Testable requirement and scenario seeds.
 
 Avoid phases, services, packages, databases, technologies, or whole-product buckets.
@@ -62,6 +65,11 @@ Native compact outlines preserve content-addressed requirement summaries. Full r
 summary to same-change, same-capability, same-operation-type atomic operations, and every operation
 to its exact seed digest. A preserved legacy outline maps its operation index/type slot instead;
 never invent summary prose and claim it was in the legacy outline.
+
+For historical forward replay only, a preserved legacy v1 slot asserts operation-type presence,
+not block cardinality. Every declared type must occur at least once, no undeclared type may occur,
+and all parsed requirement identities must be unique. A single legacy ADDED slot may expand to
+several ADDED blocks. Native historical and revised-expanded replay remain exact.
 
 ## Change sizing
 
@@ -151,16 +159,19 @@ requirements and linked milestone both contain every and only change in the pred
 
 Each target-stage root directly depends on the anchor through `phase-gate/outcome-verified`.
 Non-roots inherit it. Every requirement gate is exactly `archived`. Before resolving any
-target/later change, provide one current schema-1.1 gate state with exactly one outcome-receipt
+target/later change, provide one current schema-1.2 gate state with exactly one schema-1.1
+outcome-receipt
 reference per required predecessor. The resolver proves that the predecessor is absent from active
 changes, appears under exactly one real `archive/YYYY-MM-DD-<change>` directory, its archived
-deltas match the roadmap, and current main specs contain the resulting requirement state. It then
-runs strict spec validation and checks the receipt's byte digest and supplemental
-`required_evidence` checks.
+deltas match the roadmap, the complete archive set has the declared digest, and current main specs
+contain the resulting requirement state. It then runs strict spec validation and reruns every
+supplemental `required_evidence` check through an externally selected verifier whose absolute
+executable and SHA-256 are pinned by a policy outside the project root.
 
 `strict-validation`, `implemented`, `specs-synced`, and `archived` are reserved authority, not
-supplemental evidence IDs. Self-attestations cannot substitute for archive and current-spec state.
-Missing, duplicate, unexpected, stale, incomplete, or drifted gate state blocks propose.
+supplemental evidence IDs. Self-attestations cannot substitute for archive, current-spec state, or
+external verifier output bound to byte-addressed evidence. Missing, duplicate, unexpected, stale,
+incomplete, or drifted gate state/policy/evidence blocks propose.
 
 ## Source-reading and coverage gates
 
@@ -219,3 +230,9 @@ Every ADDED/MODIFIED requirement needs a SHALL or MUST body and at least one lev
 OpenSpec delta headings are exact contracts: `## ADDED Requirements`, `## MODIFIED Requirements`,
 `## REMOVED Requirements`, `## RENAMED Requirements`, `### Requirement: <name>`, and
 `#### Scenario: <name>`. Do not rely on extra spaces or alternate heading levels.
+
+Recognize structural headings, RENAMED `FROM`/`TO`, and REMOVED metadata only outside Markdown
+fences. Support backtick and tilde fences with Markdown's marker-length closing rule; a shorter
+inner marker cannot close a longer outer fence. Each REMOVED block contains exactly one non-empty
+`**Reason**:` and one non-empty `**Migration**:` before its first real Scenario, both outside
+fences. Fenced examples remain raw body text and never create operations or satisfy metadata.

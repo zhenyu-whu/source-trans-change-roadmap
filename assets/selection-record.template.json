@@ -90,6 +90,40 @@
         "raw_report_json": "<exact OpenSpec 1.6 JSON output>",
         "raw_report_sha256": "<SHA-256 of exact raw JSON bytes>"
       },
+      "archive_replay": {
+        "status": "PASS",
+        "command": [
+          "openspec",
+          "archive",
+          "<change>",
+          "-y",
+          "--json"
+        ],
+        "post_validation_command": [
+          "openspec",
+          "validate",
+          "--specs",
+          "--strict",
+          "--json"
+        ],
+        "purpose_remediation_required": [
+          "<introduced capability requiring exact generated-placeholder replacement>"
+        ],
+        "purpose_remediation": [
+          {
+            "capability": "<introduced capability>",
+            "path": "openspec/specs/<capability>/spec.md",
+            "action": "replace-tool-generated-purpose",
+            "input_sha256": "<raw archived main-spec bytes digest>",
+            "purpose_seed_sha256": "<substantive outline/roadmap Purpose digest>",
+            "output_sha256": "<remediated main-spec bytes digest>"
+          }
+        ],
+        "raw_archive_post_state_sha256": "<exact raw structured post-state digest>",
+        "raw_archive_closed_world_sha256": "<raw closed-world main-spec manifest digest>",
+        "remediated_closed_world_sha256": "<remediated closed-world manifest digest>",
+        "expected_post_state_sha256": "<independently computed exact post-state digest>"
+      },
       "source_fidelity": {
         "status": "PASS",
         "checked_sections": [],

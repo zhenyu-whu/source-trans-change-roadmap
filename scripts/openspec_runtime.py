@@ -7,12 +7,15 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 from openspec_delta import (
+    is_openspec_generated_placeholder_purpose,
+    is_placeholder_purpose,
     normalize_markdown_block,
     parse_delta_spec,
     parse_main_spec,
@@ -30,7 +33,9 @@ NONSEMANTIC_REPORT_FIELDS = {
     "workspace_root",
 }
 _VERSION_CACHE: Dict[str, str] = {}
-_REPLAY_CACHE: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+_REPLAY_CACHE: Dict[
+    Tuple[str, str, str, str, str], Dict[str, Any]
+] = {}
 
 
 class OpenSpecExecutionError(RuntimeError):
@@ -57,15 +62,58 @@ def semantic_report(value: Any) -> Any:
     return value
 
 
-def openspec_version(expected_version: str, cwd: Path) -> str:
-    """Resolve the installed binary and require its exact declared version."""
+def _executable_identity(executable: str) -> Dict[str, Any]:
+    realpath = os.path.realpath(executable)
+    digest = hashlib.sha256()
+    with open(realpath, "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise OpenSpecExecutionError(
+                "openspec executable target is not a regular file"
+            )
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(handle.fileno())
+    identity = {
+        "realpath": realpath,
+        "device": before.st_dev,
+        "inode": before.st_ino,
+        "size": before.st_size,
+        "mtime_ns": before.st_mtime_ns,
+        "sha256": digest.hexdigest(),
+    }
+    if (
+        before.st_dev != after.st_dev
+        or before.st_ino != after.st_ino
+        or before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+    ):
+        raise OpenSpecExecutionError(
+            "openspec executable changed while fingerprinting"
+        )
+    identity["fingerprint"] = hashlib.sha256(
+        json.dumps(
+            identity,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return identity
 
+
+def _verified_openspec(
+    expected_version: str, cwd: Path
+) -> Tuple[str, Dict[str, Any], str]:
     executable = shutil.which("openspec")
     if not executable:
         raise OpenSpecExecutionError(
             "openspec CLI is unavailable; strict validation fails closed"
         )
-    version = _VERSION_CACHE.get(executable)
+    identity = _executable_identity(executable)
+    version = _VERSION_CACHE.get(identity["fingerprint"])
     if version is None:
         try:
             process = subprocess.run(
@@ -92,14 +140,25 @@ def openspec_version(expected_version: str, cwd: Path) -> str:
             raise OpenSpecExecutionError(
                 "openspec --version returned an empty version"
             )
-        _VERSION_CACHE[executable] = version
+        after_identity = _executable_identity(executable)
+        if after_identity != identity:
+            raise OpenSpecExecutionError(
+                "openspec executable changed during version verification"
+            )
+        _VERSION_CACHE[identity["fingerprint"]] = version
     if version != expected_version:
         raise OpenSpecExecutionError(
             "roadmap requires OpenSpec {}, installed CLI is {}".format(
                 expected_version, version
             )
         )
-    return version
+    return executable, identity, version
+
+
+def openspec_version(expected_version: str, cwd: Path) -> str:
+    """Resolve the installed binary and require exact version and identity."""
+
+    return _verified_openspec(expected_version, cwd)[2]
 
 
 def run_openspec_json(
@@ -109,12 +168,9 @@ def run_openspec_json(
 ) -> Dict[str, Any]:
     """Run one fixed OpenSpec JSON command and require exit zero/object stdout."""
 
-    version = openspec_version(expected_version, cwd)
-    executable = shutil.which("openspec")
-    if not executable:
-        raise OpenSpecExecutionError(
-            "openspec CLI disappeared after version verification"
-        )
+    executable, executable_identity, version = _verified_openspec(
+        expected_version, cwd
+    )
     command = [executable, *arguments]
     environment = dict(os.environ)
     environment["NO_COLOR"] = "1"
@@ -151,7 +207,13 @@ def run_openspec_json(
         "stdout": stdout,
         "stderr": stderr,
         "report": parsed,
+        "executable_identity": executable_identity,
     }
+    if _executable_identity(executable) != executable_identity:
+        raise OpenSpecExecutionError(
+            "openspec executable changed during command execution",
+            result,
+        )
     if stderr:
         raise OpenSpecExecutionError(
             "openspec {} wrote unexpected stderr: {}".format(
@@ -275,13 +337,16 @@ def replay_forward_workspace(
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
+    _, executable_identity, _ = _verified_openspec(
+        expected_version, Path.cwd()
+    )
     cache_key = (
         artifact_set_sha256,
         expected_version,
         change_name,
         contract_digest,
+        executable_identity["fingerprint"],
     )
-    openspec_version(expected_version, Path.cwd())
     cached = _REPLAY_CACHE.get(cache_key)
     if cached is not None:
         return copy.deepcopy(cached)
@@ -576,14 +641,7 @@ def _expected_post_archive_state(
             if baseline
             else ""
         )
-        if (
-            not purpose
-            or re.search(
-                r"\b(?:TBD|TODO)\b|Update Purpose after archive",
-                purpose,
-                re.IGNORECASE,
-            )
-        ):
+        if is_placeholder_purpose(purpose):
             raise OpenSpecExecutionError(
                 "capability '{}' lacks a non-placeholder Purpose seed".format(
                     capability
@@ -695,11 +753,7 @@ def _remediate_introduced_purposes(
             raw = output.read_bytes(relative).decode("utf-8")
             parsed = parse_main_spec(raw)
             purpose = parsed.get("purpose", "")
-            if not re.search(
-                r"\bTBD\b.*created by archiving change",
-                purpose,
-                re.IGNORECASE,
-            ):
+            if not is_openspec_generated_placeholder_purpose(purpose):
                 raise OpenSpecExecutionError(
                     "introduced capability did not expose the expected tool-generated TBD Purpose"
                 )
@@ -765,10 +819,8 @@ def _actual_post_archive_state(
                     capability, "; ".join(parsed["errors"])
                 )
             )
-        if not allow_placeholders and re.search(
-            r"\b(?:TBD|TODO)\b|Update Purpose after archive",
-            parsed["purpose"],
-            re.IGNORECASE,
+        if not allow_placeholders and is_placeholder_purpose(
+            parsed["purpose"]
         ):
             raise OpenSpecExecutionError(
                 "post-archive Purpose still contains a placeholder"

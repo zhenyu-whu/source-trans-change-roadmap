@@ -1,16 +1,24 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "kind": "openspec-outcome-receipt",
   "roadmap_sha256": "<canonical full roadmap digest>",
   "source_set_digest": "<source-index digest>",
   "stage_gate_id": "p0-to-p1",
+  "milestone": "p0-complete",
   "change": "<required archived predecessor change>",
   "archive_path": "openspec/changes/archive/YYYY-MM-DD-<change>",
+  "archive_set_sha256": "<same complete archive-set digest as gate state>",
   "checks": [
     {
       "id": "<one exact stage_gate.required_evidence id>",
-      "status": "PASS",
-      "evidence": "<non-empty outcome evidence produced from the archived behavior>"
+      "verifier": "<external trust-policy verifier id>",
+      "evidence_path": "openspec/gate-evidence/p0-to-p1/<change>/<check-id>.json",
+      "evidence_sha256": "<exact evidence artifact bytes SHA-256>",
+      "subject": "p0-complete",
+      "producer": "<same external trust-policy verifier id>",
+      "command": "<exact command identity pinned by external trust policy>",
+      "observed_at": "YYYY-MM-DDTHH:MM:SSZ",
+      "commit": "<40- or 64-character lowercase Git object id, or verifier-mapped stable revision>"
     }
   ],
   "receipt_sha256": "<canonical digest excluding this field>"
