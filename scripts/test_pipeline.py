@@ -18,7 +18,12 @@ from index_sources import (
     build_source_index_from_inputs,
 )
 from render_outputs import render
-from resolve_packet import _fresh_index, _source_markdown, resolve
+from resolve_packet import (
+    _fresh_index,
+    _resolve_main_specs,
+    _source_markdown,
+    resolve,
+)
 from validate_roadmap import (
     _canonical_digest,
     roadmap_outline_projection,
@@ -644,6 +649,83 @@ Historical reference: `docs/old-source.md`.
         with self.assertRaises(ValueError):
             render(roadmap_path, index_path, self.root / "invalid-out")
 
+    def test_winner_projection_normalizes_only_order_insensitive_fields(self) -> None:
+        reordered = copy.deepcopy(self.roadmap)
+        second_capability = copy.deepcopy(reordered["capabilities"][0])
+        second_capability.update(
+            {
+                "id": "example-observation",
+                "title": "Example observation",
+                "purpose": "Expose a second observable example outcome.",
+                "introduced_by": "add-example-observation",
+            }
+        )
+        reordered["capabilities"].append(second_capability)
+
+        second_change = copy.deepcopy(reordered["changes"][0])
+        second_change.update(
+            {
+                "name": "add-example-observation",
+                "order": 2,
+                "title": "Add example observation",
+                "intent": "Deliver a second observable example outcome.",
+            }
+        )
+        second_impact = second_change["capability_impacts"][0]
+        second_impact["capability"] = "example-observation"
+        second_impact["requirement_ops"][0][
+            "requirement"
+        ] = "Expose the observation"
+        second_impact["expected_base"][
+            "spec_path"
+        ] = "openspec/specs/example-observation/spec.md"
+        second_spec = second_change["artifact_brief"]["specs"][0]
+        second_spec["capability"] = "example-observation"
+        second_spec["requirement_seeds"][0]["name"] = "Expose the observation"
+        reordered["changes"].append(second_change)
+        reordered["enablers"][0]["supports_changes"].append(
+            "add-example-observation"
+        )
+        reordered["milestones"][0]["changes"].append(
+            "add-example-observation"
+        )
+        for assignment in reordered["coverage"]["assignments"]:
+            if assignment["classification"] == "required":
+                assignment["capabilities"].append("example-observation")
+        self._refresh_selection(reordered)
+
+        preserved = reordered["selection_evidence"]["outlines"][0]
+        projection_digest = _canonical_digest(preserved)
+        preserved["capabilities"].reverse()
+        preserved["changes"].reverse()
+        for change in preserved["changes"]:
+            change["evidence_sections"].reverse()
+            change["depends_on"].reverse()
+        for category in ("required", "related", "deferred", "unassigned"):
+            preserved["coverage_summary"][category].reverse()
+        for links in preserved["coverage_summary"][
+            "capability_links"
+        ].values():
+            links.reverse()
+
+        preserved_digest = _canonical_digest(preserved)
+        self.assertNotEqual(projection_digest, preserved_digest)
+        validation = next(
+            item
+            for item in reordered["selection_evidence"]["validations"]
+            if item["anonymous_id"] == "A"
+        )
+        validation["outline_sha256"] = preserved_digest
+        validation["report"] = validate_outline(
+            preserved, self.index, strict=True
+        )
+        reordered["selection_evidence"]["winner"][
+            "outline_sha256"
+        ] = preserved_digest
+
+        report = validate_roadmap(reordered, self.index, strict=True)
+        self.assertTrue(report["valid"], report)
+
     def test_directory_discovery_detects_added_and_removed_members(self) -> None:
         directory_index = build_source_index_from_inputs(
             self.root,
@@ -689,6 +771,16 @@ Historical reference: `docs/old-source.md`.
             "source-index-digest",
             {issue["code"] for issue in report["issues"]},
         )
+        outline_report = validate_outline(
+            self.roadmap["selection_evidence"]["outlines"][0],
+            tampered_index,
+            strict=True,
+        )
+        self.assertFalse(outline_report["valid"])
+        self.assertIn(
+            "source-index-digest",
+            {issue["code"] for issue in outline_report["issues"]},
+        )
 
     def test_coverage_spoof_metadata_cannot_create_provenance(self) -> None:
         invalid = copy.deepcopy(self.roadmap)
@@ -706,6 +798,84 @@ Historical reference: `docs/old-source.md`.
         codes = {issue["code"] for issue in report["issues"]}
         self.assertIn("unknown-field", codes)
         self.assertIn("coverage-read-class-conflict", codes)
+
+    def test_supporting_objects_may_supply_related_provenance(self) -> None:
+        unassigned = next(
+            item
+            for item in self.roadmap["coverage"]["assignments"]
+            if item["classification"] == "unassigned"
+        )
+        section_id = unassigned["section_id"]
+        document = self.index["documents"][0]
+        section = next(
+            item
+            for item in document["sections"]
+            if item["section_id"] == section_id
+        )
+        for owner_group, use_for in (
+            ("capabilities", "capability"),
+            ("enablers", "enabler"),
+            ("milestones", "milestone"),
+        ):
+            with self.subTest(owner_group=owner_group):
+                supporting = copy.deepcopy(self.roadmap)
+                supporting_ref = {
+                    "doc_id": document["doc_id"],
+                    "section_id": section_id,
+                    "content_sha256": section["content_sha256"],
+                    "use_for": use_for,
+                    "read_class": "related-read",
+                    "rationale": "Supporting context outside change evidence.",
+                }
+                supporting[owner_group][0]["source_refs"].append(
+                    supporting_ref
+                )
+                assignment = next(
+                    item
+                    for item in supporting["coverage"]["assignments"]
+                    if item["section_id"] == section_id
+                )
+                assignment["classification"] = "related"
+                assignment["capabilities"] = []
+                self._refresh_selection(supporting)
+                projected_evidence = {
+                    evidence
+                    for change in supporting["selection_evidence"][
+                        "outlines"
+                    ][0]["changes"]
+                    for evidence in change["evidence_sections"]
+                }
+                self.assertNotIn(section_id, projected_evidence)
+                report = validate_roadmap(
+                    supporting, self.index, strict=True
+                )
+                self.assertTrue(report["valid"], report)
+
+        invalid_deferred = copy.deepcopy(self.roadmap)
+        invalid_deferred["deferred"] = [
+            {
+                "id": "later-supporting-context",
+                "title": "Later supporting context",
+                "reason": "Keep deferred provenance class-fixed.",
+                "source_refs": [
+                    {
+                        "doc_id": document["doc_id"],
+                        "section_id": section_id,
+                        "content_sha256": section["content_sha256"],
+                        "use_for": "deferred",
+                        "read_class": "related-read",
+                        "rationale": "Adversarial deferred read class.",
+                    }
+                ],
+            }
+        ]
+        report = validate_roadmap(
+            invalid_deferred, self.index, strict=False
+        )
+        self.assertIn(
+            "wrong-read-class",
+            {issue["code"] for issue in report["issues"]},
+        )
 
     def test_deferred_section_cannot_also_seed_must_read_behavior(self) -> None:
         invalid = copy.deepcopy(self.roadmap)
@@ -744,6 +914,104 @@ Historical reference: `docs/old-source.md`.
         codes = {issue["code"] for issue in report["issues"]}
         self.assertIn("requirement-op-seed-missing", codes)
         self.assertIn("seed-without-requirement-op", codes)
+
+    def test_requirement_operation_identities_are_mutually_exclusive(self) -> None:
+        rename = lambda source, target: {
+            "op": "RENAMED",
+            "from": source,
+            "to": target,
+            "migration_constraint": "Preserve compatibility during migration.",
+        }
+        cases = [
+            (
+                "modify-remove",
+                [
+                    {"op": "MODIFIED", "requirement": "Expose the example"},
+                    {"op": "REMOVED", "requirement": "Expose the example"},
+                ],
+                ["Expose the example"],
+                "requirement-operation-identity-collision",
+            ),
+            (
+                "rename-modify-source",
+                [
+                    rename("Expose the example", "Renamed example"),
+                    {"op": "MODIFIED", "requirement": "Expose the example"},
+                ],
+                ["Renamed example", "Expose the example"],
+                "requirement-operation-identity-collision",
+            ),
+            (
+                "duplicate-rename-source",
+                [
+                    rename("Expose the example", "Renamed example"),
+                    rename("Expose the example", "Second renamed example"),
+                ],
+                ["Renamed example", "Second renamed example"],
+                "requirement-operation-identity-collision",
+            ),
+            (
+                "rename-noop",
+                [rename("Expose the example", "Expose the example")],
+                ["Expose the example"],
+                "requirement-rename-noop",
+            ),
+            (
+                "target-collision",
+                [
+                    {"op": "ADDED", "requirement": "Renamed example"},
+                    rename("Expose the example", "Renamed example"),
+                ],
+                ["Renamed example"],
+                "requirement-operation-identity-collision",
+            ),
+        ]
+        for label, operations, seed_names, expected_code in cases:
+            with self.subTest(label=label):
+                invalid = copy.deepcopy(self.roadmap)
+                invalid["capabilities"][0]["lifecycle"] = "existing"
+                invalid["capabilities"][0]["introduced_by"] = None
+                change = invalid["changes"][0]
+                impact = change["capability_impacts"][0]
+                impact["capability_effect"] = "evolve"
+                impact["expected_base"]["state"] = "present"
+                impact["requirement_ops"] = operations
+                spec = change["artifact_brief"]["specs"][0]
+                seed_template = spec["requirement_seeds"][0]
+                spec["requirement_seeds"] = []
+                for seed_name in seed_names:
+                    seed = copy.deepcopy(seed_template)
+                    seed["name"] = seed_name
+                    spec["requirement_seeds"].append(seed)
+                report = validate_roadmap(invalid, self.index, strict=True)
+                self.assertFalse(report["valid"])
+                self.assertIn(
+                    expected_code,
+                    {issue["code"] for issue in report["issues"]},
+                    report,
+                )
+
+    def test_resolver_defensively_rejects_operation_identity_collision(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        change = invalid["changes"][0]
+        impact = change["capability_impacts"][0]
+        impact["capability_effect"] = "evolve"
+        impact["expected_base"]["state"] = "present"
+        impact["requirement_ops"] = [
+            {"op": "MODIFIED", "requirement": "Expose the example"},
+            {"op": "REMOVED", "requirement": "Expose the example"},
+        ]
+        spec_path = self.root / impact["expected_base"]["spec_path"]
+        spec_path.parent.mkdir(parents=True)
+        spec_path.write_text(
+            "# Example\n\n### Requirement: Expose the example\n",
+            encoding="utf-8",
+        )
+        _, failures = _resolve_main_specs(self.root, invalid, change)
+        self.assertIn(
+            "requirement-operation-identity-collision",
+            {failure["code"] for failure in failures},
+        )
 
     def test_rename_requires_migration_and_target_seed(self) -> None:
         invalid = copy.deepcopy(self.roadmap)
@@ -863,6 +1131,70 @@ Historical reference: `docs/old-source.md`.
         self.assertNotIn(
             "packets/99-obsolete.md",
             {record["path"] for record in manifest["generated_files"]},
+        )
+
+    def test_renderer_stale_leaf_symlink_never_deletes_target(self) -> None:
+        roadmap_path = self.root / "roadmap.json"
+        index_path = self.root / "source-index.json"
+        output = self.root / "symlink-render"
+        roadmap_path.write_text(json.dumps(self.roadmap), encoding="utf-8")
+        index_path.write_text(json.dumps(self.index), encoding="utf-8")
+        render(roadmap_path, index_path, output)
+
+        old_packet = output / "packets/01-add-example-behavior.md"
+        user_copy = output / "packets/user-copy.md"
+        user_copy.write_bytes(old_packet.read_bytes())
+        expected_user_bytes = user_copy.read_bytes()
+        old_packet.unlink()
+        old_packet.symlink_to(user_copy.name)
+
+        updated = copy.deepcopy(self.roadmap)
+        new_name = "add-renamed-example-behavior"
+        updated["changes"][0]["name"] = new_name
+        updated["capabilities"][0]["introduced_by"] = new_name
+        updated["enablers"][0]["supports_changes"] = [new_name]
+        updated["milestones"][0]["changes"] = [new_name]
+        self._refresh_selection(updated)
+        roadmap_path.write_text(json.dumps(updated), encoding="utf-8")
+        render(roadmap_path, index_path, output)
+
+        self.assertTrue(
+            (output / "packets/01-add-renamed-example-behavior.md").is_file()
+        )
+        self.assertTrue(old_packet.is_symlink())
+        self.assertEqual(user_copy.read_bytes(), expected_user_bytes)
+
+    def test_renderer_rejects_stale_paths_below_symlink_parent(self) -> None:
+        roadmap_path = self.root / "roadmap.json"
+        index_path = self.root / "source-index.json"
+        output = self.root / "parent-symlink-render"
+        roadmap_path.write_text(json.dumps(self.roadmap), encoding="utf-8")
+        index_path.write_text(json.dumps(self.index), encoding="utf-8")
+        render(roadmap_path, index_path, output)
+
+        outside_file = self.root / "outside-user-copy.md"
+        outside_file.write_text(
+            "same digest user-owned content\n", encoding="utf-8"
+        )
+        legacy_parent = output / "legacy"
+        legacy_parent.symlink_to(self.root, target_is_directory=True)
+        manifest_path = output / "render-manifest.json"
+        previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+        previous["generated_files"].append(
+            {
+                "path": "legacy/outside-user-copy.md",
+                "sha256": hashlib.sha256(
+                    outside_file.read_bytes()
+                ).hexdigest(),
+            }
+        )
+        manifest_path.write_text(json.dumps(previous), encoding="utf-8")
+
+        render(roadmap_path, index_path, output)
+        self.assertTrue(legacy_parent.is_symlink())
+        self.assertEqual(
+            outside_file.read_text(encoding="utf-8"),
+            "same digest user-owned content\n",
         )
 
     def test_sources_outside_root_are_rejected_by_default(self) -> None:

@@ -14,7 +14,11 @@ from index_sources import (
     discover_from_descriptors,
     resolve_portable_path,
 )
-from validate_roadmap import load_json, validate_roadmap
+from validate_roadmap import (
+    load_json,
+    requirement_operation_conflicts,
+    validate_roadmap,
+)
 
 
 def _source_set_digest(documents: List[Dict[str, Any]]) -> str:
@@ -268,6 +272,19 @@ def _resolve_main_specs(
                     "message": "live main spec changed after the snapshot",
                 }
             )
+            continue
+        operation_conflicts = requirement_operation_conflicts(
+            impact.get("requirement_ops")
+        )
+        if operation_conflicts:
+            for conflict in operation_conflicts:
+                failures.append(
+                    {
+                        **conflict,
+                        "capability": capability_id,
+                        "path": relative_path,
+                    }
+                )
             continue
         heading_set = set(headings)
         for operation in impact["requirement_ops"]:

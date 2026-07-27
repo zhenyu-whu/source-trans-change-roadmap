@@ -159,6 +159,11 @@ Each ADDED/MODIFIED target and each RENAMED `to` target has exactly one same-nam
 RENAMED also requires a non-empty migration constraint. REMOVED has no replacement seed. A
 `retire` impact contains only REMOVED operations and its specs brief has no seeds.
 
+Operation identity is exclusive per capability impact: no two operations may consume or produce
+the same requirement name, and a produced target cannot also be another operation's consumed
+base. MODIFIED may consume and reproduce its own identity. Rename source/target equality,
+duplicate rename sources, and target collisions are invalid.
+
 ## Typed dependencies and sizing
 
 ```json
@@ -285,6 +290,9 @@ Allowed classifications: `required`, `related`, `deferred`, `unassigned`.
 Only references that pass field, document, section, digest, `use_for`, and `read_class` validation
 enter the provenance registry. Arbitrary metadata cannot satisfy coverage. The exhaustive
 inventory is a human assignment gate, not keyword-based semantic classification.
+Capability, enabler, and milestone `source_refs` may carry any valid read class so supporting
+objects can own related context; deferred references remain class-fixed and coverage must still
+match the exact provenance class.
 
 ## Outline and selection evidence
 
@@ -319,8 +327,10 @@ Preserve at least three valid outlines. Each validation report and digest must m
 deterministic validator. The evaluation covers every outline exactly once and selects a
 non-vetoed candidate that also exists in the preserved outlines. The winner must identify that
 same candidate, use a lowercase 64-character digest, and equal the full roadmap's
-capability/DAG/coverage projection. Every borrowed mechanism records source candidate, evidence,
-application, and successful revalidation.
+capability/DAG/coverage projection after sorting order-insensitive capability, change, evidence,
+coverage, and link collections; its digest still binds the preserved outline's exact array order.
+Every borrowed mechanism records source candidate, evidence, application, and successful
+revalidation.
 
 ## Freshness and rendering semantics
 
@@ -331,4 +341,6 @@ Explicit historical alias warnings remain non-blocking.
 
 `render-manifest.json.generated_files` records every renderer-owned payload path and digest (the
 manifest does not self-hash). On the next render, a stale file is removed only when the prior
-manifest owned it and its current digest still matches; user-created or edited files are preserved.
+manifest owned it, its current digest still matches, every parent is a real directory, and the
+leaf is the same regular file opened without following symlinks. Symlinks, user-created files, and
+edited files are preserved.

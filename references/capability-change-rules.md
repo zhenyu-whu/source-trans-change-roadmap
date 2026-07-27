@@ -47,6 +47,11 @@ An `introduce` impact may contain only `ADDED`. A `retire` impact contains only 
 Each ADDED/MODIFIED target and RENAMED `to` target maps to exactly one same-name seed; REMOVED
 maps to no seed. No seed may exist without a matching non-removal operation.
 
+Within one capability impact, each requirement identity belongs to one operation only. Treat
+MODIFIED as consuming and producing the same identity, REMOVED and RENAMED.from as consuming a
+base identity, and ADDED and RENAMED.to as producing a target identity. Reject collisions across
+operations, repeated rename sources or targets, and `RENAMED.from == RENAMED.to`.
+
 ## Change sizing
 
 A change is a temporal, reviewable delivery unit with:
@@ -135,6 +140,8 @@ must resolve only through Must Read; a related section only through Related Read
 section only through Negative and Deferred Read. An unassigned section cannot claim capability
 relevance or have validated references elsewhere. Only references that pass document, section,
 digest, use, and class checks count as provenance.
+Capability, enabler, and milestone references may use the valid class appropriate to their
+supporting context; deferred references remain fixed to Negative and Deferred Read.
 
 This is an assignment gate, not semantic auto-classification. The planner must review the inventory.
 

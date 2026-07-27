@@ -22,6 +22,7 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
 - Requirement ops: `<ADDED|MODIFIED|REMOVED|RENAMED>` with exact target names
 - Seed mapping: every ADDED/MODIFIED/RENAMED.to target has one same-name seed; REMOVED has none
 - Rename migration: `<required migration constraint for RENAMED>`
+- Identity gate: no base/target identity is claimed by two operations; rename from/to differ
 - Expected base: `<present|absent>` at `<spec-path>`
 
 ## Sizing exception

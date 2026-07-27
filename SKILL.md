@@ -172,6 +172,8 @@ For each capability impact:
   checks.
 - Map each ADDED/MODIFIED and RENAMED `to` target to exactly one same-name seed. RENAMED records a
   migration constraint. REMOVED has no seed; retire impacts contain only REMOVED and no seeds.
+- Reject any cross-operation requirement identity collision: consumed bases and produced targets
+  are exclusive, rename sources/targets are unique, and a rename cannot keep the same name.
 
 For each dependency:
 
@@ -230,7 +232,8 @@ Generated outputs include:
 
 The manifest owns generated payload paths by digest (without self-hashing). A later render deletes
 an obsolete generated file only when the previous manifest recorded it and it remains unchanged;
-edited and user-created files are preserved.
+only no-follow regular files below non-symlink parents are eligible. Edited, symlinked, and
+user-created files are preserved.
 
 ### 8. Resolve immediately before propose
 

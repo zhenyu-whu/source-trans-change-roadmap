@@ -4,8 +4,10 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -558,12 +560,70 @@ def _safe_generated_path(output: Path, relative: Any) -> Optional[Path]:
     relative_path = Path(relative)
     if relative_path.is_absolute() or ".." in relative_path.parts:
         return None
-    candidate = (output / relative_path).resolve()
+    root = Path(os.path.abspath(os.fspath(output)))
+    candidate = root / relative_path
+    current = root
+    for part in relative_path.parts[:-1]:
+        try:
+            metadata = current.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(
+            metadata.st_mode
+        ):
+            return None
+        current = current / part
     try:
-        candidate.relative_to(output.resolve())
-    except ValueError:
+        metadata = current.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
         return None
     return candidate
+
+
+def _unlink_owned_regular_file(path: Path, expected_sha: str) -> bool:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if not no_follow:
+        return False
+    directory_flags = os.O_RDONLY | no_follow | getattr(
+        os, "O_DIRECTORY", 0
+    )
+    file_flags = os.O_RDONLY | no_follow
+    parent_fd: Optional[int] = None
+    file_fd: Optional[int] = None
+    try:
+        parent_fd = os.open(path.parent, directory_flags)
+        file_fd = os.open(path.name, file_flags, dir_fd=parent_fd)
+        opened = os.fstat(file_fd)
+        if not stat.S_ISREG(opened.st_mode):
+            return False
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(file_fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        if digest.hexdigest() != expected_sha:
+            return False
+        lexical = os.stat(
+            path.name, dir_fd=parent_fd, follow_symlinks=False
+        )
+        if (
+            not stat.S_ISREG(lexical.st_mode)
+            or lexical.st_dev != opened.st_dev
+            or lexical.st_ino != opened.st_ino
+        ):
+            return False
+        os.unlink(path.name, dir_fd=parent_fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
 
 
 def _remove_stale_generated_files(
@@ -584,12 +644,8 @@ def _remove_stale_generated_files(
         ):
             continue
         path = _safe_generated_path(output, relative)
-        if (
-            path is not None
-            and path.is_file()
-            and _sha256_file(path) == expected_sha
-        ):
-            path.unlink()
+        if path is not None:
+            _unlink_owned_regular_file(path, expected_sha)
 
 
 def render(

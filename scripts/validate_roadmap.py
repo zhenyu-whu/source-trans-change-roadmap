@@ -2,6 +2,7 @@
 """Validate a canonical source-to-OpenSpec change roadmap."""
 
 import argparse
+import copy
 import hashlib
 import json
 import re
@@ -157,7 +158,7 @@ def validate_refs(
     sections: Dict[str, Any],
     used_sections: Set[str],
     require_nonempty: bool = True,
-    expected_read_class: str = "must-read",
+    expected_read_class: Optional[str] = "must-read",
     read_sections: Optional[Dict[str, Set[str]]] = None,
     registry: Optional[List[Dict[str, str]]] = None,
 ) -> None:
@@ -200,7 +201,11 @@ def validate_refs(
                 "{}.read_class".format(ref_path),
                 "must be one of {}".format(", ".join(sorted(READ_CLASSES))),
             )
-        elif read_class and read_class != expected_read_class:
+        elif (
+            read_class
+            and expected_read_class is not None
+            and read_class != expected_read_class
+        ):
             valid_ref = False
             reporter.error(
                 "wrong-read-class",
@@ -367,6 +372,229 @@ def _canonical_digest(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def validate_source_index(
+    source_index: Dict[str, Any], reporter: Reporter
+) -> None:
+    """Validate the integrity and replay semantics shared by all roadmap kinds."""
+    _reject_unknown(
+        source_index,
+        {
+            "schema_version",
+            "kind",
+            "project_root",
+            "allow_outside_root",
+            "source_inputs",
+            "source_set_digest",
+            "documents",
+            "aliases",
+            "warnings",
+            "index_digest",
+        },
+        reporter,
+        "source-index",
+    )
+    if source_index.get("schema_version") != "1.1":
+        reporter.error(
+            "source-index-schema-version",
+            "source-index.schema_version",
+            "expected '1.1'",
+        )
+    if source_index.get("kind") != "source-index":
+        reporter.error(
+            "source-index-kind",
+            "source-index.kind",
+            "expected 'source-index'",
+        )
+    stable_index = {
+        key: value
+        for key, value in source_index.items()
+        if key not in {"project_root", "index_digest"}
+    }
+    if source_index.get("index_digest") != _canonical_digest(stable_index):
+        reporter.error(
+            "source-index-digest",
+            "source-index.index_digest",
+            "does not match the canonical source-index payload",
+        )
+    allow_outside_root = source_index.get("allow_outside_root")
+    if not isinstance(allow_outside_root, bool):
+        reporter.error(
+            "source-index-outside-root-policy",
+            "source-index.allow_outside_root",
+            "must be a boolean",
+        )
+    source_inputs = source_index.get("source_inputs")
+    if not isinstance(source_inputs, list) or not source_inputs:
+        reporter.error(
+            "source-input-descriptors-missing",
+            "source-index.source_inputs",
+            "must preserve at least one original discovery input",
+        )
+        return
+    for descriptor_index, descriptor in enumerate(source_inputs):
+        descriptor_path = "source-index.source_inputs[{}]".format(
+            descriptor_index
+        )
+        if not isinstance(descriptor, dict):
+            reporter.error("type", descriptor_path, "must be an object")
+            continue
+        kind = descriptor.get("kind")
+        allowed_descriptor_fields = (
+            {"kind", "path", "pattern", "portable"}
+            if kind == "directory"
+            else {"kind", "path", "portable"}
+            if kind == "file"
+            else {"kind", "pattern", "portable"}
+            if kind == "glob"
+            else {"kind"}
+        )
+        _reject_unknown(
+            descriptor,
+            allowed_descriptor_fields,
+            reporter,
+            descriptor_path,
+        )
+        if kind not in {"directory", "file", "glob"}:
+            reporter.error(
+                "source-input-kind",
+                "{}.kind".format(descriptor_path),
+                "must be directory, file, or glob",
+            )
+            continue
+        expected_portable = kind == "glob" or (
+            isinstance(descriptor.get("path"), str)
+            and not Path(descriptor["path"]).is_absolute()
+        )
+        if descriptor.get("portable") is not expected_portable:
+            reporter.error(
+                "source-input-portability",
+                "{}.portable".format(descriptor_path),
+                "does not match the descriptor path/pattern",
+            )
+        if kind in {"directory", "file"}:
+            stored_path = descriptor.get("path")
+            if not isinstance(stored_path, str) or not stored_path:
+                reporter.error(
+                    "source-input-path",
+                    "{}.path".format(descriptor_path),
+                    "must be non-empty text",
+                )
+            elif (
+                Path(stored_path).is_absolute()
+                and allow_outside_root is not True
+            ) or (
+                not Path(stored_path).is_absolute()
+                and ".." in Path(stored_path).parts
+            ):
+                reporter.error(
+                    "unsafe-source-input-path",
+                    "{}.path".format(descriptor_path),
+                    "absolute paths need opt-in and relative paths cannot contain '..'",
+                )
+            if (
+                kind == "directory"
+                and descriptor.get("pattern") != "**/*.md"
+            ):
+                reporter.error(
+                    "source-input-pattern",
+                    "{}.pattern".format(descriptor_path),
+                    "directory descriptors must use **/*.md",
+                )
+        else:
+            pattern = descriptor.get("pattern")
+            if (
+                not isinstance(pattern, str)
+                or not pattern
+                or Path(pattern).is_absolute()
+                or ".." in Path(pattern).parts
+            ):
+                reporter.error(
+                    "unsafe-source-input-pattern",
+                    "{}.pattern".format(descriptor_path),
+                    "must be a non-empty project-relative pattern without '..'",
+                )
+
+
+def requirement_operation_conflicts(
+    operations: Any,
+) -> List[Dict[str, Any]]:
+    """Return conflicting requirement identity claims across distinct operations."""
+    if not isinstance(operations, list):
+        return []
+    claims: Dict[str, Dict[str, Any]] = {}
+    failures: List[Dict[str, Any]] = []
+    for operation_index, operation in enumerate(operations):
+        if not isinstance(operation, dict):
+            continue
+        op_name = operation.get("op")
+        local_claims: Dict[str, Set[str]] = {}
+        if op_name == "ADDED":
+            target = operation.get("requirement")
+            if isinstance(target, str) and target:
+                local_claims.setdefault(target, set()).add("target")
+        elif op_name == "MODIFIED":
+            identity = operation.get("requirement")
+            if isinstance(identity, str) and identity:
+                local_claims.setdefault(identity, set()).update(
+                    {"base", "target"}
+                )
+        elif op_name == "REMOVED":
+            base = operation.get("requirement")
+            if isinstance(base, str) and base:
+                local_claims.setdefault(base, set()).add("base")
+        elif op_name == "RENAMED":
+            base = operation.get("from")
+            target = operation.get("to")
+            if (
+                isinstance(base, str)
+                and base
+                and isinstance(target, str)
+                and target
+                and base == target
+            ):
+                failures.append(
+                    {
+                        "code": "requirement-rename-noop",
+                        "operation_index": operation_index,
+                        "identity": base,
+                        "message": "RENAMED.from and RENAMED.to must be different",
+                    }
+                )
+            if isinstance(base, str) and base:
+                local_claims.setdefault(base, set()).add("base")
+            if isinstance(target, str) and target:
+                local_claims.setdefault(target, set()).add("target")
+        for identity, roles in local_claims.items():
+            previous = claims.get(identity)
+            if previous is not None:
+                failures.append(
+                    {
+                        "code": "requirement-operation-identity-collision",
+                        "operation_index": operation_index,
+                        "other_operation_index": previous[
+                            "operation_index"
+                        ],
+                        "identity": identity,
+                        "message": (
+                            "requirement identity '{}' is already claimed by "
+                            "operation {} as {}; operation {} also claims it as {}"
+                        ).format(
+                            identity,
+                            previous["operation_index"],
+                            "/".join(sorted(previous["roles"])),
+                            operation_index,
+                            "/".join(sorted(roles)),
+                        ),
+                    }
+                )
+                continue
+            claims[identity] = {
+                "operation_index": operation_index,
+                "roles": roles,
+            }
+    return failures
+
+
 def _recursive_keys(value: Any) -> Iterable[str]:
     if isinstance(value, dict):
         for key, nested in value.items():
@@ -381,6 +609,7 @@ def validate_outline(
     outline: Dict[str, Any], source_index: Dict[str, Any], strict: bool = False
 ) -> Dict[str, Any]:
     reporter = Reporter()
+    validate_source_index(source_index, reporter)
     _, sections = _index_maps(source_index)
     _reject_unknown(
         outline,
@@ -979,6 +1208,95 @@ def roadmap_outline_projection(
     }
 
 
+def _normalize_outline_projection(value: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize only outline fields whose order has no contract meaning."""
+    normalized = copy.deepcopy(value)
+
+    capabilities = normalized.get("capabilities")
+    if isinstance(capabilities, list):
+        capabilities.sort(
+            key=lambda item: (
+                item.get("id", "") if isinstance(item, dict) else "",
+                json.dumps(
+                    item,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            )
+        )
+
+    changes = normalized.get("changes")
+    if isinstance(changes, list):
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            evidence = change.get("evidence_sections")
+            if isinstance(evidence, list):
+                evidence.sort(
+                    key=lambda item: json.dumps(
+                        item,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+            links = change.get("depends_on")
+            if isinstance(links, list):
+                links.sort(
+                    key=lambda item: json.dumps(
+                        item,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+        changes.sort(
+            key=lambda item: (
+                (
+                    0,
+                    item.get("order"),
+                )
+                if isinstance(item, dict)
+                and isinstance(item.get("order"), int)
+                else (1, 0),
+                json.dumps(
+                    item,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            )
+        )
+
+    coverage = normalized.get("coverage_summary")
+    if isinstance(coverage, dict):
+        for category in COVERAGE_CLASSES:
+            values = coverage.get(category)
+            if isinstance(values, list):
+                values.sort(
+                    key=lambda item: json.dumps(
+                        item,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+        capability_links = coverage.get("capability_links")
+        if isinstance(capability_links, dict):
+            for links in capability_links.values():
+                if isinstance(links, list):
+                    links.sort(
+                        key=lambda item: json.dumps(
+                            item,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                    )
+    return normalized
+
+
 def validate_selection_evidence(
     evidence: Any,
     roadmap: Dict[str, Any],
@@ -1302,7 +1620,9 @@ def validate_selection_evidence(
                 "does not match the selected outline",
             )
         projection = roadmap_outline_projection(roadmap, winner_id)
-        if projection != winner_outline:
+        if _normalize_outline_projection(
+            projection
+        ) != _normalize_outline_projection(winner_outline):
             reporter.error(
                 "winner-expansion-mismatch",
                 "selection_evidence.winner",
@@ -1387,145 +1707,7 @@ def validate_roadmap(
         reporter,
         "$",
     )
-    _reject_unknown(
-        source_index,
-        {
-            "schema_version",
-            "kind",
-            "project_root",
-            "allow_outside_root",
-            "source_inputs",
-            "source_set_digest",
-            "documents",
-            "aliases",
-            "warnings",
-            "index_digest",
-        },
-        reporter,
-        "source-index",
-    )
-    if source_index.get("schema_version") != "1.1":
-        reporter.error(
-            "source-index-schema-version",
-            "source-index.schema_version",
-            "expected '1.1'",
-        )
-    if source_index.get("kind") != "source-index":
-        reporter.error(
-            "source-index-kind",
-            "source-index.kind",
-            "expected 'source-index'",
-        )
-    stable_index = {
-        key: value
-        for key, value in source_index.items()
-        if key not in {"project_root", "index_digest"}
-    }
-    if source_index.get("index_digest") != _canonical_digest(stable_index):
-        reporter.error(
-            "source-index-digest",
-            "source-index.index_digest",
-            "does not match the canonical source-index payload",
-        )
-    allow_outside_root = source_index.get("allow_outside_root")
-    if not isinstance(allow_outside_root, bool):
-        reporter.error(
-            "source-index-outside-root-policy",
-            "source-index.allow_outside_root",
-            "must be a boolean",
-        )
-    source_inputs = source_index.get("source_inputs")
-    if not isinstance(source_inputs, list) or not source_inputs:
-        reporter.error(
-            "source-input-descriptors-missing",
-            "source-index.source_inputs",
-            "must preserve at least one original discovery input",
-        )
-    else:
-        for descriptor_index, descriptor in enumerate(source_inputs):
-            descriptor_path = "source-index.source_inputs[{}]".format(
-                descriptor_index
-            )
-            if not isinstance(descriptor, dict):
-                reporter.error("type", descriptor_path, "must be an object")
-                continue
-            kind = descriptor.get("kind")
-            allowed_descriptor_fields = (
-                {"kind", "path", "pattern", "portable"}
-                if kind == "directory"
-                else {"kind", "path", "portable"}
-                if kind == "file"
-                else {"kind", "pattern", "portable"}
-                if kind == "glob"
-                else {"kind"}
-            )
-            _reject_unknown(
-                descriptor,
-                allowed_descriptor_fields,
-                reporter,
-                descriptor_path,
-            )
-            if kind not in {"directory", "file", "glob"}:
-                reporter.error(
-                    "source-input-kind",
-                    "{}.kind".format(descriptor_path),
-                    "must be directory, file, or glob",
-                )
-                continue
-            if descriptor.get("portable") is not (
-                kind == "glob"
-                or (
-                    isinstance(descriptor.get("path"), str)
-                    and not Path(descriptor["path"]).is_absolute()
-                )
-            ):
-                reporter.error(
-                    "source-input-portability",
-                    "{}.portable".format(descriptor_path),
-                    "does not match the descriptor path/pattern",
-                )
-            if kind in {"directory", "file"}:
-                stored_path = descriptor.get("path")
-                if not isinstance(stored_path, str) or not stored_path:
-                    reporter.error(
-                        "source-input-path",
-                        "{}.path".format(descriptor_path),
-                        "must be non-empty text",
-                    )
-                elif (
-                    Path(stored_path).is_absolute()
-                    and allow_outside_root is not True
-                ) or (
-                    not Path(stored_path).is_absolute()
-                    and ".." in Path(stored_path).parts
-                ):
-                    reporter.error(
-                        "unsafe-source-input-path",
-                        "{}.path".format(descriptor_path),
-                        "absolute paths need opt-in and relative paths cannot contain '..'",
-                    )
-                if (
-                    kind == "directory"
-                    and descriptor.get("pattern") != "**/*.md"
-                ):
-                    reporter.error(
-                        "source-input-pattern",
-                        "{}.pattern".format(descriptor_path),
-                        "directory descriptors must use **/*.md",
-                    )
-            else:
-                pattern = descriptor.get("pattern")
-                if (
-                    not isinstance(pattern, str)
-                    or not pattern
-                    or Path(pattern).is_absolute()
-                    or ".." in Path(pattern).parts
-                ):
-                    reporter.error(
-                        "unsafe-source-input-pattern",
-                        "{}.pattern".format(descriptor_path),
-                        "must be a non-empty project-relative pattern without '..'",
-                    )
+    validate_source_index(source_index, reporter)
     documents, sections = _index_maps(source_index)
     used_sections: Set[str] = set()
     read_sections: Dict[str, Set[str]] = {
@@ -1748,6 +1930,7 @@ def validate_roadmap(
             documents,
             sections,
             used_sections,
+            expected_read_class=None,
             read_sections=read_sections,
             registry=provenance_registry,
         )
@@ -1990,6 +2173,17 @@ def validate_roadmap(
                             ", ".join(sorted(unknown_op_keys))
                         ),
                     )
+            for conflict in requirement_operation_conflicts(
+                requirement_ops
+            ):
+                conflict_index = conflict["operation_index"]
+                reporter.error(
+                    conflict["code"],
+                    "{}.requirement_ops[{}]".format(
+                        impact_path, conflict_index
+                    ),
+                    conflict["message"],
+                )
             if effect == "introduce" and any(
                 op_name != "ADDED" for op_name in op_names
             ):
@@ -2462,6 +2656,7 @@ def validate_roadmap(
             documents,
             sections,
             used_sections,
+            expected_read_class=None,
             read_sections=read_sections,
             registry=provenance_registry,
         )
@@ -2546,6 +2741,7 @@ def validate_roadmap(
             documents,
             sections,
             used_sections,
+            expected_read_class=None,
             read_sections=read_sections,
             registry=provenance_registry,
         )
