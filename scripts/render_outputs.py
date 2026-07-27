@@ -7,12 +7,12 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from safe_output import SafeOutputTree
 from validate_roadmap import (
     _canonical_digest,
     load_json,
@@ -20,7 +20,6 @@ from validate_roadmap import (
     requirement_operation_digest,
     requirement_seed_digest,
     validate_roadmap,
-    write_json,
 )
 
 
@@ -247,7 +246,7 @@ def _change_packet(
                             for requirement in gate["requirements"]
                         )
                     ),
-                    "- Evidence kinds per attestation: {}".format(
+                    "- Supplemental outcome-receipt checks: {}".format(
                         ", ".join(gate["required_evidence"])
                     ),
                     "- Rationale: {}".format(gate["rationale"]),
@@ -270,6 +269,13 @@ def _change_packet(
                     operation["migration_constraint"],
                 )
                 if operation["op"] == "RENAMED"
+                else "{} {} (Reason: {}; Migration: {})".format(
+                    operation["op"],
+                    operation["requirement"],
+                    operation["reason"],
+                    operation["migration"],
+                )
+                if operation["op"] == "REMOVED"
                 else "{} {}".format(
                     operation["op"], operation["requirement"]
                 )
@@ -466,6 +472,7 @@ def _change_packet(
             "```",
             "",
             "Any non-zero exit is a freshness, live-spec, or phase-gate failure. Stop before propose.",
+            "Stage-gate PASS requires real archived predecessor directories, strict current main specs, and byte-bound outcome receipts; self-attestation is not accepted.",
             "After artifacts are generated, run:",
             "",
             "```bash",
@@ -767,104 +774,23 @@ def _coverage_markdown(
     return "\n".join(lines)
 
 
-def _copy_if_needed(source: Path, destination: Path) -> None:
-    if source.resolve() == destination.resolve():
-        return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(str(source), str(destination))
-
-
-def _sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _previous_manifest(output: Path) -> Dict[str, Any]:
-    path = output / "render-manifest.json"
-    if not path.is_file():
-        return {}
+def _previous_manifest(output_tree: SafeOutputTree) -> Dict[str, Any]:
     try:
-        manifest = load_json(path)
-    except (OSError, ValueError, json.JSONDecodeError):
+        manifest = output_tree.read_json_if_present("render-manifest.json")
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return {}
-    if manifest.get("kind") != "roadmap-render-manifest":
+    if manifest is None:
+        return {}
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("kind") != "roadmap-render-manifest"
+    ):
         return {}
     return manifest
 
 
-def _safe_generated_path(output: Path, relative: Any) -> Optional[Path]:
-    if not isinstance(relative, str) or not relative:
-        return None
-    relative_path = Path(relative)
-    if relative_path.is_absolute() or ".." in relative_path.parts:
-        return None
-    root = Path(os.path.abspath(os.fspath(output)))
-    candidate = root / relative_path
-    current = root
-    for part in relative_path.parts[:-1]:
-        try:
-            metadata = current.lstat()
-        except OSError:
-            return None
-        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(
-            metadata.st_mode
-        ):
-            return None
-        current = current / part
-    try:
-        metadata = current.lstat()
-    except OSError:
-        return None
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-        return None
-    return candidate
-
-
-def _unlink_owned_regular_file(path: Path, expected_sha: str) -> bool:
-    no_follow = getattr(os, "O_NOFOLLOW", 0)
-    if not no_follow:
-        return False
-    directory_flags = os.O_RDONLY | no_follow | getattr(
-        os, "O_DIRECTORY", 0
-    )
-    file_flags = os.O_RDONLY | no_follow
-    parent_fd: Optional[int] = None
-    file_fd: Optional[int] = None
-    try:
-        parent_fd = os.open(path.parent, directory_flags)
-        file_fd = os.open(path.name, file_flags, dir_fd=parent_fd)
-        opened = os.fstat(file_fd)
-        if not stat.S_ISREG(opened.st_mode):
-            return False
-        digest = hashlib.sha256()
-        while True:
-            chunk = os.read(file_fd, 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-        if digest.hexdigest() != expected_sha:
-            return False
-        lexical = os.stat(
-            path.name, dir_fd=parent_fd, follow_symlinks=False
-        )
-        if (
-            not stat.S_ISREG(lexical.st_mode)
-            or lexical.st_dev != opened.st_dev
-            or lexical.st_ino != opened.st_ino
-        ):
-            return False
-        os.unlink(path.name, dir_fd=parent_fd)
-        return True
-    except OSError:
-        return False
-    finally:
-        if file_fd is not None:
-            os.close(file_fd)
-        if parent_fd is not None:
-            os.close(parent_fd)
-
-
 def _remove_stale_generated_files(
-    output: Path,
+    output_tree: SafeOutputTree,
     previous: Dict[str, Any],
     current_paths: Set[str],
 ) -> None:
@@ -880,9 +806,10 @@ def _remove_stale_generated_files(
             r"[0-9a-f]{64}", expected_sha if isinstance(expected_sha, str) else ""
         ):
             continue
-        path = _safe_generated_path(output, relative)
-        if path is not None:
-            _unlink_owned_regular_file(path, expected_sha)
+        try:
+            output_tree.unlink_if_digest(relative, expected_sha)
+        except ValueError:
+            continue
 
 
 def render(
@@ -893,217 +820,220 @@ def render(
 ) -> Dict[str, Any]:
     roadmap = load_json(roadmap_path)
     source_index = load_json(index_path)
-    report = validate_roadmap(roadmap, source_index, strict=not allow_warnings)
+    report = validate_roadmap(
+        roadmap,
+        source_index,
+        strict=not allow_warnings,
+        replay_forward=True,
+    )
     if not report["valid"]:
         raise ValueError(
             "roadmap validation failed: {}".format(json.dumps(report["summary"]))
         )
 
-    previous_manifest = _previous_manifest(output)
-    output.mkdir(parents=True, exist_ok=True)
-    packets_dir = output / "packets"
-    packets_dir.mkdir(parents=True, exist_ok=True)
-    _copy_if_needed(roadmap_path, output / "roadmap.json")
-    _copy_if_needed(index_path, output / "source-index.json")
-
-    _, sections = _maps(source_index)
-    capabilities = {item["id"]: item for item in roadmap["capabilities"]}
-    enablers = {item["id"]: item for item in roadmap["enablers"]}
-    (output / "roadmap.md").write_text(
-        _roadmap_markdown(roadmap, capabilities, enablers), encoding="utf-8"
-    )
-    (output / "coverage.md").write_text(
-        _coverage_markdown(roadmap, source_index), encoding="utf-8"
-    )
-
-    packet_records: List[Dict[str, Any]] = []
-    for change in sorted(roadmap["changes"], key=lambda value: value["order"]):
-        packet_id, content = _change_packet(
-            roadmap, change, capabilities, enablers, sections
+    with SafeOutputTree(output) as output_tree:
+        previous_manifest = _previous_manifest(output_tree)
+        written: Dict[str, str] = {}
+        written["roadmap.json"] = output_tree.write_bytes(
+            "roadmap.json", roadmap_path.read_bytes()
         )
-        filename = "{:02d}-{}.md".format(change["order"], change["name"])
-        packet_path = packets_dir / filename
-        packet_path.write_text(content, encoding="utf-8")
-        packet_records.append(
-            {
-                "packet_id": packet_id,
-                "change": change["name"],
-                "path": packet_path.relative_to(output).as_posix(),
-                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
-            }
+        written["source-index.json"] = output_tree.write_bytes(
+            "source-index.json", index_path.read_bytes()
         )
 
-    selection = roadmap["selection_evidence"]
-    selection_dir = output / "selection"
-    selection_records: List[Dict[str, Any]] = []
-    preserved_legacy = {
-        record["anonymous_id"]: record
-        for record in selection.get("preserved_legacy_outlines", [])
-        if isinstance(record, dict)
-    }
-    for outline in selection["outlines"]:
-        relative = Path("selection") / "outlines" / (
-            outline["anonymous_id"] + ".json"
+        _, sections = _maps(source_index)
+        capabilities = {item["id"]: item for item in roadmap["capabilities"]}
+        enablers = {item["id"]: item for item in roadmap["enablers"]}
+        written["roadmap.md"] = output_tree.write_text(
+            "roadmap.md", _roadmap_markdown(roadmap, capabilities, enablers)
         )
-        legacy_record = preserved_legacy.get(outline["anonymous_id"])
-        if legacy_record is not None:
-            (output / relative).parent.mkdir(
-                parents=True, exist_ok=True
+        written["coverage.md"] = output_tree.write_text(
+            "coverage.md", _coverage_markdown(roadmap, source_index)
+        )
+
+        packet_records: List[Dict[str, Any]] = []
+        for change in sorted(
+            roadmap["changes"], key=lambda value: value["order"]
+        ):
+            packet_id, content = _change_packet(
+                roadmap, change, capabilities, enablers, sections
             )
-            (output / relative).write_bytes(
-                base64.b64decode(legacy_record["bytes_base64"])
+            relative = (
+                Path("packets")
+                / "{:02d}-{}.md".format(change["order"], change["name"])
+            ).as_posix()
+            written[relative] = output_tree.write_text(relative, content)
+            packet_records.append(
+                {
+                    "packet_id": packet_id,
+                    "change": change["name"],
+                    "path": relative,
+                    "sha256": written[relative],
+                }
             )
-        else:
-            write_json(output / relative, outline)
-        selection_records.append(
-            {
-                "kind": "outline",
-                "anonymous_id": outline["anonymous_id"],
-                "path": relative.as_posix(),
-                "sha256": hashlib.sha256(
-                    (output / relative).read_bytes()
-                ).hexdigest(),
-            }
-        )
-    for validation in selection["validations"]:
-        relative = Path("selection") / "validation" / (
-            validation["anonymous_id"] + ".json"
-        )
-        write_json(output / relative, validation)
-        selection_records.append(
-            {
-                "kind": "validation",
-                "anonymous_id": validation["anonymous_id"],
-                "path": relative.as_posix(),
-                "sha256": hashlib.sha256(
-                    (output / relative).read_bytes()
-                ).hexdigest(),
-            }
-        )
-    for forward_test in selection["forward_tests"]:
-        base = (
-            Path("selection")
-            / "forward-tests"
-            / forward_test["phase"]
-            / forward_test["anonymous_id"]
-            / forward_test["role"]
-        )
-        evidence_relative = base / "evidence.json"
-        write_json(output / evidence_relative, forward_test)
-        selection_records.append(
-            {
-                "kind": "forward-test-evidence",
-                "phase": forward_test["phase"],
-                "anonymous_id": forward_test["anonymous_id"],
-                "role": forward_test["role"],
-                "path": evidence_relative.as_posix(),
-                "sha256": _sha256_file(output / evidence_relative),
-            }
-        )
-        validation_relative = base / "validation.json"
-        validation_path = output / validation_relative
-        validation_path.write_text(
-            forward_test["validation"]["raw_report_json"],
-            encoding="utf-8",
-        )
-        selection_records.append(
-            {
-                "kind": "forward-test-validation",
-                "phase": forward_test["phase"],
-                "anonymous_id": forward_test["anonymous_id"],
-                "role": forward_test["role"],
-                "path": validation_relative.as_posix(),
-                "sha256": _sha256_file(validation_path),
-            }
-        )
-        for artifact in forward_test["artifacts"]:
-            artifact_relative = (
-                base / "artifacts" / Path(artifact["path"])
+
+        selection = roadmap["selection_evidence"]
+        selection_records: List[Dict[str, Any]] = []
+        preserved_legacy = {
+            record["anonymous_id"]: record
+            for record in selection.get("preserved_legacy_outlines", [])
+            if isinstance(record, dict)
+        }
+        for outline in selection["outlines"]:
+            relative = (
+                Path("selection")
+                / "outlines"
+                / (outline["anonymous_id"] + ".json")
+            ).as_posix()
+            legacy_record = preserved_legacy.get(outline["anonymous_id"])
+            if legacy_record is not None:
+                written[relative] = output_tree.write_bytes(
+                    relative,
+                    base64.b64decode(legacy_record["bytes_base64"]),
+                )
+            else:
+                written[relative] = output_tree.write_json(relative, outline)
+            selection_records.append(
+                {
+                    "kind": "outline",
+                    "anonymous_id": outline["anonymous_id"],
+                    "path": relative,
+                    "sha256": written[relative],
+                }
             )
-            artifact_path = output / artifact_relative
-            artifact_path.parent.mkdir(parents=True, exist_ok=True)
-            artifact_path.write_text(
-                artifact["content"], encoding="utf-8"
+        for validation in selection["validations"]:
+            relative = (
+                Path("selection")
+                / "validation"
+                / (validation["anonymous_id"] + ".json")
+            ).as_posix()
+            written[relative] = output_tree.write_json(relative, validation)
+            selection_records.append(
+                {
+                    "kind": "validation",
+                    "anonymous_id": validation["anonymous_id"],
+                    "path": relative,
+                    "sha256": written[relative],
+                }
+            )
+        for forward_test in selection["forward_tests"]:
+            base = (
+                Path("selection")
+                / "forward-tests"
+                / forward_test["phase"]
+                / forward_test["anonymous_id"]
+                / forward_test["role"]
+            )
+            evidence_relative = (base / "evidence.json").as_posix()
+            written[evidence_relative] = output_tree.write_json(
+                evidence_relative, forward_test
             )
             selection_records.append(
                 {
-                    "kind": "forward-test-artifact",
+                    "kind": "forward-test-evidence",
                     "phase": forward_test["phase"],
                     "anonymous_id": forward_test["anonymous_id"],
                     "role": forward_test["role"],
-                    "artifact_kind": artifact["kind"],
-                    "path": artifact_relative.as_posix(),
-                    "sha256": _sha256_file(artifact_path),
+                    "path": evidence_relative,
+                    "sha256": written[evidence_relative],
                 }
             )
-    evaluation_path = selection_dir / "evaluation.json"
-    write_json(evaluation_path, selection["evaluation"])
-    selection_records.append(
-        {
-            "kind": "evaluation",
-            "path": evaluation_path.relative_to(output).as_posix(),
-            "sha256": hashlib.sha256(evaluation_path.read_bytes()).hexdigest(),
-        }
-    )
-    winner_path = selection_dir / "winner.json"
-    write_json(
-        winner_path,
-        {
-            "protocol": selection["protocol"],
-            "winner": selection["winner"],
-            "outline_compatibility": selection[
-                "outline_compatibility"
-            ],
-            "forward_test_evaluation": selection.get(
-                "forward_test_evaluation"
-            ),
-            "borrow_record": selection["borrow_record"],
-        },
-    )
-    selection_records.append(
-        {
-            "kind": "winner",
-            "path": winner_path.relative_to(output).as_posix(),
-            "sha256": hashlib.sha256(winner_path.read_bytes()).hexdigest(),
-        }
-    )
-
-    generated_paths: Set[str] = {
-        "roadmap.json",
-        "source-index.json",
-        "roadmap.md",
-        "coverage.md",
-    }
-    generated_paths.update(record["path"] for record in packet_records)
-    generated_paths.update(record["path"] for record in selection_records)
-    generated_records = [
-        {"path": relative, "sha256": _sha256_file(output / relative)}
-        for relative in sorted(generated_paths)
-    ]
-    _remove_stale_generated_files(
-        output, previous_manifest, generated_paths
-    )
-    manifest = {
-        "schema_version": "1.2",
-        "kind": "roadmap-render-manifest",
-        "roadmap_id": roadmap["roadmap_id"],
-        "roadmap_sha256": _canonical_digest(roadmap),
-        "source_set_digest": roadmap["source_set_digest"],
-        "skill_provenance": roadmap["skill_provenance"],
-        "stage_gates": [
+            validation_relative = (base / "validation.json").as_posix()
+            written[validation_relative] = output_tree.write_text(
+                validation_relative,
+                forward_test["validation"]["raw_report_json"],
+            )
+            selection_records.append(
+                {
+                    "kind": "forward-test-validation",
+                    "phase": forward_test["phase"],
+                    "anonymous_id": forward_test["anonymous_id"],
+                    "role": forward_test["role"],
+                    "path": validation_relative,
+                    "sha256": written[validation_relative],
+                }
+            )
+            for artifact in forward_test["artifacts"]:
+                artifact_relative = (
+                    base / "artifacts" / Path(artifact["path"])
+                ).as_posix()
+                written[artifact_relative] = output_tree.write_text(
+                    artifact_relative, artifact["content"]
+                )
+                selection_records.append(
+                    {
+                        "kind": "forward-test-artifact",
+                        "phase": forward_test["phase"],
+                        "anonymous_id": forward_test["anonymous_id"],
+                        "role": forward_test["role"],
+                        "artifact_kind": artifact["kind"],
+                        "path": artifact_relative,
+                        "sha256": written[artifact_relative],
+                    }
+                )
+        evaluation_relative = "selection/evaluation.json"
+        written[evaluation_relative] = output_tree.write_json(
+            evaluation_relative, selection["evaluation"]
+        )
+        selection_records.append(
             {
-                "id": gate["id"],
-                "sha256": _canonical_digest(gate),
+                "kind": "evaluation",
+                "path": evaluation_relative,
+                "sha256": written[evaluation_relative],
             }
-            for gate in roadmap.get("stage_gates", [])
-        ],
-        "packets": packet_records,
-        "selection": selection_records,
-        "generated_files": generated_records,
-        "source_warnings": source_index.get("warnings", []),
-    }
-    write_json(output / "render-manifest.json", manifest)
-    return manifest
+        )
+        winner_relative = "selection/winner.json"
+        written[winner_relative] = output_tree.write_json(
+            winner_relative,
+            {
+                "protocol": selection["protocol"],
+                "winner": selection["winner"],
+                "outline_compatibility": selection[
+                    "outline_compatibility"
+                ],
+                "forward_test_evaluation": selection.get(
+                    "forward_test_evaluation"
+                ),
+                "borrow_record": selection["borrow_record"],
+            },
+        )
+        selection_records.append(
+            {
+                "kind": "winner",
+                "path": winner_relative,
+                "sha256": written[winner_relative],
+            }
+        )
+
+        generated_paths = set(written)
+        generated_records = [
+            {"path": relative, "sha256": written[relative]}
+            for relative in sorted(generated_paths)
+        ]
+        _remove_stale_generated_files(
+            output_tree, previous_manifest, generated_paths
+        )
+        manifest = {
+            "schema_version": "1.2",
+            "kind": "roadmap-render-manifest",
+            "roadmap_id": roadmap["roadmap_id"],
+            "roadmap_sha256": _canonical_digest(roadmap),
+            "source_set_digest": roadmap["source_set_digest"],
+            "skill_provenance": roadmap["skill_provenance"],
+            "stage_gates": [
+                {
+                    "id": gate["id"],
+                    "sha256": _canonical_digest(gate),
+                }
+                for gate in roadmap.get("stage_gates", [])
+            ],
+            "packets": packet_records,
+            "selection": selection_records,
+            "generated_files": generated_records,
+            "source_warnings": source_index.get("warnings", []),
+        }
+        output_tree.write_json("render-manifest.json", manifest)
+        return manifest
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

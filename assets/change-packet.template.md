@@ -5,6 +5,7 @@
 - Change: `<change-name>`
 - Source set: `<source_set_digest>`
 - Main specs protocol: `<snapshot|recompute-at-propose>`
+- Replay scope: `local synthetic baseline`; cumulative dependency-chain replay is a later final gate
 
 ## Propose contract
 
@@ -20,6 +21,8 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
 - Milestone: `<from-stage milestone>` with every required change/gate
 - Anchor/path: `<this change> → ... → <after-change>`
 - Resolver receipt: `--gate-state <stage-gate-id>.json`
+- Authority: every predecessor change is absent from active changes, present exactly once under
+  `openspec/changes/archive/YYYY-MM-DD-<change>`, and bound to an outcome receipt
 
 ## Capability impacts
 
@@ -28,9 +31,13 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
 - Effect: `<introduce|evolve|retire>`
 - Requirement ops: `<ADDED|MODIFIED|REMOVED|RENAMED>` with exact target names
 - Seed mapping: every ADDED/MODIFIED/RENAMED.to target has one same-name seed; REMOVED has none
+- Removal contract: every REMOVED block carries exact non-empty `Reason` and `Migration`
 - Rename migration: `<required migration constraint for RENAMED>`
-- Identity gate: no base/target identity is claimed by two operations; rename from/to differ
+- Identity gate: no base/target identity is claimed by two operations; rename from/to differ;
+  the one legal chain is `RENAMED(old→new)` followed by `MODIFIED(new)`
 - Expected base: `<present|absent>` at `<spec-path>`
+- Live operation handoff: include the current full requirement block and Scenario names for
+  MODIFIED/RENAMED, plus exact expected post-state
 - Refinement: `<native-summary|legacy-slot digest> → <operation digest> → <seed digest|null>`
 - Refinement kind/rationale: `<exact|split|source-correction>` / `<why>`
 
@@ -74,6 +81,23 @@ For every requirement seed, include separate direct Must Read references.
 ## Freshness resolver
 
 Run `resolve_packet.py`. It replays the original source discovery and rejects membership drift.
-For a later-stage change it also recomputes every predecessor milestone attestation and current
-evidence-file digest. A non-zero exit requires re-indexing/replanning or refreshed gate receipts;
+For a later-stage change it also proves every predecessor milestone from real archived directories,
+strict-valid current main specs, and byte-bound outcome receipts. A non-zero exit requires
+re-indexing/replanning or refreshed authoritative receipts;
 do not search for similar prose, accept a changed main spec, or bypass an incomplete phase gate.
+
+When building the first revised root/middle/high-risk replay evidence before
+`selection_evidence` exists, use the narrowly scoped resolver mode:
+
+```bash
+python3 scripts/resolve_packet.py \
+  --root <project-root> \
+  --roadmap <roadmap.json> \
+  --index <source-index.json> \
+  --change <declared-representative> \
+  --forward-test-bootstrap \
+  --format markdown
+```
+
+This mode is not a propose bypass: it rejects non-representatives, source drift, live-main-spec
+drift, and every warning outside the intentionally incomplete selection-evidence closure.

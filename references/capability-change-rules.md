@@ -41,7 +41,7 @@ Keep the spec-level effect separate from requirement-level delta operations.
 
 - `ADDED`
 - `MODIFIED`
-- `REMOVED`
+- `REMOVED`, with exact non-empty `reason` and `migration`
 - `RENAMED`, with explicit `from`, `to`, and `migration_constraint`
 
 An `introduce` impact may contain only `ADDED`. A `retire` impact contains only `REMOVED`.
@@ -53,6 +53,10 @@ MODIFIED as consuming and producing the same identity, REMOVED and RENAMED.from 
 base identity, and ADDED and RENAMED.to as producing a target identity. Reject collisions across
 operations, repeated rename sources or targets, and `RENAMED.from == RENAMED.to`.
 Reject leading/trailing whitespace before identity matching.
+
+One ordered exception is legal: `RENAMED(old→new)` followed by `MODIFIED(new)`. The baseline must
+contain `old`; archive applies rename before modification; the final seed and exact Scenario list
+belong to `new`. No other operation may claim either identity.
 
 Native compact outlines preserve content-addressed requirement summaries. Full roadmaps map every
 summary to same-change, same-capability, same-operation-type atomic operations, and every operation
@@ -146,9 +150,17 @@ requirements and linked milestone both contain every and only change in the pred
 `after_change` is the direct DAG anchor, not proof that the whole milestone completed.
 
 Each target-stage root directly depends on the anchor through `phase-gate/outcome-verified`.
-Non-roots inherit it. Before resolving any target/later change, provide a current gate-state receipt
-with one attestation per requirement and content-addressed evidence files for every declared kind.
-Missing or drifted evidence blocks propose.
+Non-roots inherit it. Every requirement gate is exactly `archived`. Before resolving any
+target/later change, provide one current schema-1.1 gate state with exactly one outcome-receipt
+reference per required predecessor. The resolver proves that the predecessor is absent from active
+changes, appears under exactly one real `archive/YYYY-MM-DD-<change>` directory, its archived
+deltas match the roadmap, and current main specs contain the resulting requirement state. It then
+runs strict spec validation and checks the receipt's byte digest and supplemental
+`required_evidence` checks.
+
+`strict-validation`, `implemented`, `specs-synced`, and `archived` are reserved authority, not
+supplemental evidence IDs. Self-attestations cannot substitute for archive and current-spec state.
+Missing, duplicate, unexpected, stale, incomplete, or drifted gate state blocks propose.
 
 ## Source-reading and coverage gates
 
@@ -203,3 +215,7 @@ to design/tasks.
 
 Every ADDED/MODIFIED requirement needs a SHALL or MUST body and at least one level-4
 `#### Scenario:`.
+
+OpenSpec delta headings are exact contracts: `## ADDED Requirements`, `## MODIFIED Requirements`,
+`## REMOVED Requirements`, `## RENAMED Requirements`, `### Requirement: <name>`, and
+`#### Scenario: <name>`. Do not rely on extra spaces or alternate heading levels.

@@ -1,28 +1,18 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "kind": "openspec-roadmap-gate-state",
   "roadmap_sha256": "<canonical full roadmap digest>",
   "source_set_digest": "<source-index digest>",
   "stage_gate_id": "p0-to-p1",
   "milestone": "p0-complete",
   "after_change": "<direct phase-edge anchor>",
-  "gate": "outcome-verified",
-  "status": "PASS",
   "requirements_sha256": "<canonical stage_gate.requirements digest>",
-  "attestations": [
+  "outcome_receipts": [
     {
       "change": "<every required predecessor change>",
-      "gate": "implemented",
-      "status": "PASS",
-      "evidence": [
-        {
-          "kind": "strict-validation",
-          "path": "openspec/evidence/<change>-strict.json",
-          "sha256": "<current file SHA-256>"
-        }
-      ],
-      "attestation_sha256": "<digest excluding this field>"
+      "path": "openspec/gate-receipts/p0-to-p1/<change>.json",
+      "sha256": "<exact receipt file bytes SHA-256>"
     }
   ],
-  "gate_state_sha256": "<digest excluding this field>"
+  "gate_state_sha256": "<canonical digest excluding this field>"
 }

@@ -92,18 +92,18 @@ Every populated stage after the first has exactly one gate:
   "requirements": [
     {
       "change": "prepare-p0-data",
-      "gate": "implemented"
+      "gate": "archived"
     },
     {
       "change": "verify-p0-outcome",
-      "gate": "implemented"
+      "gate": "archived"
     }
   ],
   "dependency_type": "phase-gate",
   "gate": "outcome-verified",
   "rationale": "P1 starts only after the complete P0 milestone is evidenced.",
   "required_evidence": [
-    "strict-validation"
+    "end-to-end-outcome"
   ]
 }
 ```
@@ -115,14 +115,16 @@ Invariants:
 - `milestone` exists in `from_stage`.
 - Milestone changes and requirement changes are the same set.
 - `after_change` belongs to `from_stage` and appears in requirements.
-- `required_evidence` is a non-empty set of kebab-case evidence kinds.
+- every requirement gate is exactly `archived`.
+- `required_evidence` is a non-empty set of supplemental kebab-case outcome checks; it cannot use
+  reserved authority names `strict-validation`, `implemented`, `specs-synced`, or `archived`.
 - Every target-stage root directly depends on `after_change` through
   `phase-gate/outcome-verified`.
 - Every target or later change transitively reaches `after_change`.
 - Non-root changes inherit the gate through their same-stage DAG; extra phase edges fail.
 
 `after_change` is the direct dependency anchor. It does not prove the milestone by itself. The
-resolver requires current attestations for all `requirements`.
+resolver requires one authoritative archive/outcome receipt for every requirement.
 
 ## Capability impacts and refinement contracts
 
@@ -204,7 +206,13 @@ Refinement kinds:
 Source-correction sections must be `required` coverage linked to that capability.
 
 Every non-removal operation has one same-name seed and the refinement stores its exact digest.
-REMOVED has no seed. Leading/trailing whitespace in any requirement identity fails before matching.
+REMOVED has no seed and must carry exact, non-empty `reason` and `migration` strings; its emitted
+delta block uses canonical `**Reason**:` and `**Migration**:` lines. Leading/trailing whitespace in
+any requirement identity fails before matching.
+
+Operation identities are exclusive except for the ordered chain
+`RENAMED(old→new)` + `MODIFIED(new)`. The baseline contains `old`, the rename applies first, and
+the MODIFIED block/seed supplies the exact final body and Scenario titles for `new`.
 
 For preserved outline v1, there is no summary prose to invent. The source slot digest binds:
 
@@ -415,6 +423,67 @@ Validation stores:
 The OpenSpec 1.6 raw report must have exactly one target item with `valid: true` and `issues: []`.
 `summary.totals` must report one item, one passed, and zero failed. `durationMs` is not semantic.
 
+Every entry also has an `archive_replay` object:
+
+```json
+{
+  "status": "PASS",
+  "command": [
+    "openspec",
+    "archive",
+    "<change>",
+    "-y",
+    "--json"
+  ],
+  "post_validation_command": [
+    "openspec",
+    "validate",
+    "--specs",
+    "--strict",
+    "--json"
+  ],
+  "purpose_remediation_required": [
+    "<introduced capability>"
+  ],
+  "purpose_remediation": [
+    {
+      "capability": "<introduced capability>",
+      "path": "openspec/specs/<capability>/spec.md",
+      "action": "replace-tool-generated-purpose",
+      "input_sha256": "<raw archived spec bytes>",
+      "purpose_seed_sha256": "<outline/roadmap purpose seed>",
+      "output_sha256": "<remediated spec bytes>"
+    }
+  ],
+  "raw_archive_post_state_sha256": "<structured raw state digest>",
+  "raw_archive_closed_world_sha256": "<all raw main-spec paths and file hashes>",
+  "remediated_closed_world_sha256": "<all remediated main-spec paths and file hashes>",
+  "expected_post_state_sha256": "<independently computed exact state>"
+}
+```
+
+Strict validation recomputes every artifact content digest and the artifact-set digest before cache
+lookup, requires the exact installed OpenSpec version, materializes through the trusted no-follow
+writer, and executes:
+
+1. `openspec validate --specs --strict --json`;
+2. `openspec validate <change> --strict --json`;
+3. `openspec archive <change> -y --json`;
+4. `openspec validate --specs --strict --json`.
+
+The archive proof requires exactly one dated archive directory, removal of the active change,
+byte-identical archived artifacts, exact operation totals, exact full post-state, and a closed-world
+main-spec path set. Introduced specs first expose the OpenSpec-generated TBD Purpose. Preserve that
+raw state, then replace only Purpose from the correct candidate/full-roadmap capability seed and
+record all hashes. Non-zero JSON is retained as structured failure with status codes and
+before/after workspace tree digests; the disposable workspace is rejected even if only a partial
+mutation occurred.
+
+These workspaces prove each representative against its local synthetic baseline only. They do not
+prove the roadmap's cumulative order. Once real change artifacts exist, run a separate dependency-
+ordered chain replay in one workspace and require each prior actual post-state to equal the next
+declared baseline.
+
 Historical `expansion_binding` is null. Revised binding contains:
 
 - `roadmap_expansion_sha256`
@@ -442,23 +511,29 @@ all validate.
 ## Gate-state execution receipts
 
 For every applicable stage gate, pass one `--gate-state` file based on
-`assets/gate-state.template.json`.
+`assets/gate-state.template.json`; each referenced file follows
+`assets/outcome-receipt.template.json`.
 
 The state binds:
 
 - full canonical roadmap digest
 - source-set digest
-- stage gate, milestone, anchor, and outcome gate
+- stage gate, milestone, and anchor
 - digest of exact gate requirements
-- exactly one attestation per required change
-- the declared completion gate for each change
-- every required evidence kind
-- current project-relative evidence file bytes
+- exactly one byte-addressed outcome receipt per required change
 
-Each attestation and the complete state has its own digest. The resolver recomputes all bindings
-and reads each current evidence file. Missing state, stale roadmap, missing attestation, wrong
-completion level, evidence kind mismatch, or evidence byte drift returns
-`phase_gate_precondition_failure`.
+Each outcome receipt binds roadmap/source/gate/change, the exact real
+`openspec/changes/archive/YYYY-MM-DD-<change>` path, and one non-empty PASS check for every
+supplemental `stage_gate.required_evidence` ID. The resolver reads receipt bytes through pinned
+no-follow descriptors, recomputes both byte and canonical digests, and rejects unknown fields.
+
+Archive authority is recomputed independently: duplicate/unexpected gate states fail; active
+predecessor changes must be absent; exactly one real non-symlink dated archive must exist; archived
+delta capability/operation sets must exactly close against the roadmap; current main specs must
+reflect ADDED/MODIFIED/REMOVED/RENAMED results; and
+`openspec validate --specs --strict --json` must pass with the fixed version. Missing state, stale
+roadmap, receipt drift, FAIL/empty evidence, operation drift, or main-spec drift returns
+`phase_gate_precondition_failure`. The old schema-1.0 self-attestation path is disabled.
 
 First-stage changes need no gate state. A later change needs every gate whose target stage is not
 later than its own stage.
@@ -476,15 +551,27 @@ The manifest contains:
 - packet and selection records
 - every owned generated path/digest
 
-Stale generated files are deleted only when the previous manifest owned the same unchanged regular
-file below real, non-symlink parents.
+Stale generated files are deleted only when the previous manifest owned the same unchanged,
+single-link regular file. The renderer pins the output root, opens every parent descriptor
+component-by-component with `O_NOFOLLOW`, hashes the pinned leaf, rechecks inode/link count, and
+unlinks relative to that pinned parent. Concurrent ancestor replacement cannot redirect deletion
+outside the output tree. The trusted output/replay backend currently supports POSIX only and fails
+closed on other platforms.
 
-The resolver first validates the canonical roadmap and executing skill provenance. It then:
+The ordinary resolver first performs strict canonical validation, including zero warnings, and
+validates the executing skill provenance. It then:
 
-1. recomputes applicable stage-gate receipts;
-2. checks live main-spec state and requirement identities;
+1. recomputes authoritative archive/outcome stage-gate receipts;
+2. checks live main-spec state, full current MODIFIED/RENAMED blocks, Scenario names, and
+   requirement identities;
 3. replays source discovery and freshness;
 4. resolves exact source excerpts;
-5. emits stage-gate and summary/slot → operation → seed chains.
+5. emits stage-gate, summary/slot → operation → seed, and exact expected-post-state handoffs.
+
+Only while creating the initial revised root/middle/high-risk forward evidence may the caller use
+`--forward-test-bootstrap`. That mode accepts exactly one uniquely declared representative and
+permits only the expected missing selection/evidence closure. It still fails on all other errors or
+warnings, source drift, non-normative seeds, live-main-spec drift, and role mismatch. It is never
+valid for ordinary propose.
 
 Any non-zero exit blocks `openspec-propose`.

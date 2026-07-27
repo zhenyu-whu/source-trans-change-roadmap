@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "kind": "openspec-outcome-receipt",
+  "roadmap_sha256": "<canonical full roadmap digest>",
+  "source_set_digest": "<source-index digest>",
+  "stage_gate_id": "p0-to-p1",
+  "change": "<required archived predecessor change>",
+  "archive_path": "openspec/changes/archive/YYYY-MM-DD-<change>",
+  "checks": [
+    {
+      "id": "<one exact stage_gate.required_evidence id>",
+      "status": "PASS",
+      "evidence": "<non-empty outcome evidence produced from the archived behavior>"
+    }
+  ],
+  "receipt_sha256": "<canonical digest excluding this field>"
+}

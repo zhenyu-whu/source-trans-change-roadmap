@@ -13,6 +13,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from openspec_delta import (
+    normalize_contract_text,
+    parse_delta_spec,
+    parse_main_spec,
+)
+from openspec_runtime import (
+    OpenSpecExecutionError,
+    expected_forward_post_state_sha256,
+    replay_forward_workspace,
+    semantic_report,
+)
 
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ROADMAP_SCHEMA_VERSION = "1.2"
@@ -614,11 +625,11 @@ def validate_stage_gates(
                     required_change,
                 )
             requirement_changes.add(required_change)
-            if required_gate not in ALLOWED_GATES - {"outcome-verified"}:
+            if required_gate != "archived":
                 reporter.error(
                     "stage-gate-requirement-gate",
                     "{}.gate".format(requirement_path),
-                    "must be a concrete change completion gate",
+                    "must be archived so the resolver can query authoritative OpenSpec state",
                 )
             required_change_payload = changes.get(required_change)
             if required_change_payload is None:
@@ -661,6 +672,17 @@ def validate_stage_gates(
                 "stage-gate-required-evidence",
                 "{}.required_evidence".format(entry_path),
                 "must contain unique kebab-case evidence kinds",
+            )
+        elif set(required_evidence) & {
+            "strict-validation",
+            "implemented",
+            "specs-synced",
+            "archived",
+        }:
+            reporter.error(
+                "stage-gate-authoritative-evidence-reserved",
+                "{}.required_evidence".format(entry_path),
+                "authoritative completion checks are recomputed by the resolver; required_evidence may contain only supplemental outcome checks",
             )
         if gate_id in gates_by_id:
             reporter.error(
@@ -1137,6 +1159,28 @@ def requirement_operation_conflicts(
         for identity, roles in local_claims.items():
             previous = claims.get(identity)
             if previous is not None:
+                chain_pair = {
+                    previous.get("op"),
+                    op_name,
+                } == {"RENAMED", "MODIFIED"}
+                rename_operation = (
+                    previous.get("operation")
+                    if previous.get("op") == "RENAMED"
+                    else operation
+                )
+                modified_operation = (
+                    previous.get("operation")
+                    if previous.get("op") == "MODIFIED"
+                    else operation
+                )
+                if (
+                    chain_pair
+                    and not previous.get("chain_consumed")
+                    and rename_operation.get("to") == identity
+                    and modified_operation.get("requirement") == identity
+                ):
+                    previous["chain_consumed"] = True
+                    continue
                 failures.append(
                     {
                         "code": "requirement-operation-identity-collision",
@@ -1161,6 +1205,9 @@ def requirement_operation_conflicts(
             claims[identity] = {
                 "operation_index": operation_index,
                 "roles": roles,
+                "op": op_name,
+                "operation": operation,
+                "chain_consumed": False,
             }
     return failures
 
@@ -2847,15 +2894,9 @@ def roadmap_expansion_digest(roadmap: Dict[str, Any]) -> str:
     """Digest the final execution-bearing roadmap without circular evidence fields."""
     return _canonical_digest(
         {
-            "schema_version": roadmap.get("schema_version"),
-            "roadmap_id": roadmap.get("roadmap_id"),
-            "source_set_digest": roadmap.get("source_set_digest"),
-            "skill_provenance": roadmap.get("skill_provenance"),
-            "stage_order": roadmap.get("stage_order"),
-            "stage_gates": roadmap.get("stage_gates"),
-            "capabilities": roadmap.get("capabilities"),
-            "changes": roadmap.get("changes"),
-            "coverage": roadmap.get("coverage"),
+            key: value
+            for key, value in roadmap.items()
+            if key != "selection_evidence"
         }
     )
 
@@ -2887,6 +2928,392 @@ def revised_expansion_binding(
     }
 
 
+def _forward_capability_from_path(
+    relative_path: Any, change_name: str, main: bool = False
+) -> Optional[str]:
+    if not isinstance(relative_path, str):
+        return None
+    parts = Path(relative_path).parts
+    if main:
+        if (
+            len(parts) == 4
+            and parts[0:2] == ("openspec", "specs")
+            and parts[-1] == "spec.md"
+        ):
+            return parts[2]
+        return None
+    if (
+        len(parts) == 6
+        and parts[0:3] == ("openspec", "changes", change_name)
+        and parts[3] == "specs"
+        and parts[-1] == "spec.md"
+    ):
+        return parts[4]
+    return None
+
+
+def _forward_operation_keys(parsed: Dict[str, Any]) -> List[Tuple[str, ...]]:
+    keys: List[Tuple[str, ...]] = []
+    for operation in ("ADDED", "MODIFIED", "REMOVED"):
+        keys.extend(
+            (operation, str(item.get("name")))
+            for item in parsed.get(operation, [])
+            if isinstance(item, dict)
+        )
+    keys.extend(
+        (
+            "RENAMED",
+            str(item.get("from")),
+            str(item.get("to")),
+        )
+        for item in parsed.get("RENAMED", [])
+        if isinstance(item, dict)
+    )
+    return keys
+
+
+def _expected_operation_key(operation: Dict[str, Any]) -> Tuple[str, ...]:
+    name = str(operation.get("op"))
+    if name == "RENAMED":
+        return (
+            name,
+            str(operation.get("from")),
+            str(operation.get("to")),
+        )
+    return (name, str(operation.get("requirement")))
+
+
+def _validate_forward_delta_contract(
+    phase: str,
+    change_name: str,
+    outline_change: Dict[str, Any],
+    full_change: Dict[str, Any],
+    artifacts: List[Dict[str, Any]],
+    reporter: Reporter,
+    path: str,
+) -> None:
+    """Close artifact capability/operation/seed semantics against its change."""
+
+    contract_change = (
+        outline_change if phase == "historical-comparison" else full_change
+    )
+    impacts = {
+        impact.get("capability"): impact
+        for impact in contract_change.get("capability_impacts", [])
+        if isinstance(impact, dict)
+        and isinstance(impact.get("capability"), str)
+    }
+    delta_by_capability: Dict[str, Dict[str, Any]] = {}
+    main_by_capability: Dict[str, Dict[str, Any]] = {}
+    for artifact in artifacts:
+        kind = artifact.get("kind")
+        if kind == "delta-spec":
+            capability = _forward_capability_from_path(
+                artifact.get("path"), change_name
+            )
+            target = delta_by_capability
+        elif kind == "main-spec":
+            capability = _forward_capability_from_path(
+                artifact.get("path"), change_name, main=True
+            )
+            target = main_by_capability
+        else:
+            continue
+        if capability is None:
+            continue
+        if capability in target:
+            reporter.error(
+                "forward-test-duplicate-capability-artifact",
+                "{}.artifacts".format(path),
+                "capability '{}' has more than one {} artifact".format(
+                    capability, kind
+                ),
+            )
+        target[capability] = artifact
+    if set(delta_by_capability) != set(impacts):
+        reporter.error(
+            "forward-test-delta-capability-closure",
+            "{}.artifacts".format(path),
+            "delta capabilities must exactly equal impacted capabilities; expected {}, actual {}".format(
+                sorted(impacts), sorted(delta_by_capability)
+            ),
+        )
+    required_main = {
+        capability
+        for capability, impact in impacts.items()
+        if impact.get("capability_effect") in {"evolve", "retire"}
+    }
+    if set(main_by_capability) != required_main:
+        reporter.error(
+            "forward-test-main-spec-closure",
+            "{}.artifacts".format(path),
+            "main-spec capabilities must exactly equal evolved/retired capabilities; expected {}, actual {}".format(
+                sorted(required_main), sorted(main_by_capability)
+            ),
+        )
+
+    seeds_by_capability: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    if phase == "revised-expansion":
+        seeds_by_capability = {
+            spec.get("capability"): {
+                seed.get("name"): seed
+                for seed in spec.get("requirement_seeds", [])
+                if isinstance(seed, dict)
+                and isinstance(seed.get("name"), str)
+            }
+            for spec in full_change.get("artifact_brief", {}).get(
+                "specs", []
+            )
+            if isinstance(spec, dict)
+            and isinstance(spec.get("capability"), str)
+        }
+
+    for capability, impact in impacts.items():
+        delta_artifact = delta_by_capability.get(capability)
+        if not delta_artifact:
+            continue
+        parsed = parse_delta_spec(str(delta_artifact.get("content", "")))
+        for error in parsed["errors"]:
+            reporter.error(
+                "forward-test-delta-parse",
+                "{}.artifacts".format(path),
+                "{}: {}".format(capability, error),
+            )
+        for removed in parsed.get("REMOVED", []):
+            body = (
+                removed.get("body", "")
+                if isinstance(removed, dict)
+                else ""
+            )
+            if not re.search(
+                r"(?mi)^\s*\*\*Reason\*\*:\s*\S", body
+            ) or not re.search(
+                r"(?mi)^\s*\*\*Migration\*\*:\s*\S", body
+            ):
+                reporter.error(
+                    "forward-test-removed-metadata",
+                    "{}.artifacts".format(path),
+                    "{} REMOVED requirement '{}' must carry non-empty Reason and Migration".format(
+                        capability,
+                        removed.get("name")
+                        if isinstance(removed, dict)
+                        else "?",
+                    ),
+                )
+        actual_keys = _forward_operation_keys(parsed)
+        if phase == "historical-comparison":
+            summaries = [
+                item
+                for item in impact.get("requirement_summaries", [])
+                if isinstance(item, dict)
+            ]
+            if summaries:
+                expected_counts = Counter(
+                    str(item.get("op")) for item in summaries
+                )
+            else:
+                expected_counts = Counter(
+                    str(item)
+                    for item in impact.get("requirement_ops", [])
+                    if isinstance(item, str)
+                )
+            actual_counts = Counter(key[0] for key in actual_keys)
+            if actual_counts != expected_counts:
+                reporter.error(
+                    "forward-test-historical-operation-closure",
+                    "{}.artifacts".format(path),
+                    "{} operation counts must match the preserved outline; expected {}, actual {}".format(
+                        capability,
+                        dict(expected_counts),
+                        dict(actual_counts),
+                    ),
+                )
+            continue
+
+        operations = [
+            operation
+            for operation in impact.get("requirement_ops", [])
+            if isinstance(operation, dict)
+        ]
+        expected_keys = [
+            _expected_operation_key(operation) for operation in operations
+        ]
+        if Counter(actual_keys) != Counter(expected_keys):
+            reporter.error(
+                "forward-test-operation-closure",
+                "{}.artifacts".format(path),
+                "{} operations must exactly match the full change; expected {}, actual {}".format(
+                    capability, expected_keys, actual_keys
+                ),
+            )
+        parsed_by_key = {
+            key: block
+            for operation in ("ADDED", "MODIFIED")
+            for block in parsed.get(operation, [])
+            if isinstance(block, dict)
+            for key in [(operation, str(block.get("name")))]
+        }
+        parsed_removed_by_name = {
+            str(block.get("name")): block
+            for block in parsed.get("REMOVED", [])
+            if isinstance(block, dict)
+        }
+        main_requirements: Dict[str, Dict[str, Any]] = {}
+        main_artifact = main_by_capability.get(capability)
+        if main_artifact:
+            parsed_main = parse_main_spec(
+                str(main_artifact.get("content", ""))
+            )
+            for error in parsed_main["errors"]:
+                reporter.error(
+                    "forward-test-main-spec-parse",
+                    "{}.artifacts".format(path),
+                    "{}: {}".format(capability, error),
+                )
+            main_requirements = {
+                requirement["name"]: requirement
+                for requirement in parsed_main["requirements"]
+            }
+        seeds = seeds_by_capability.get(capability, {})
+        modified_targets = {
+            operation.get("requirement")
+            for operation in operations
+            if operation.get("op") == "MODIFIED"
+        }
+        rename_sources_by_target = {
+            operation.get("to"): operation.get("from")
+            for operation in operations
+            if operation.get("op") == "RENAMED"
+        }
+        for operation in operations:
+            operation_name = operation.get("op")
+            target = operation_target(operation)
+            if operation_name in {"ADDED", "MODIFIED"}:
+                block = parsed_by_key.get(
+                    (str(operation_name), str(target))
+                )
+            elif operation_name == "RENAMED":
+                block = main_requirements.get(str(operation.get("from")))
+            else:
+                block = None
+            rename_then_modified = (
+                operation_name == "RENAMED"
+                and target in modified_targets
+            )
+            if (
+                operation_name in {"ADDED", "MODIFIED", "RENAMED"}
+                and not rename_then_modified
+            ):
+                seed = seeds.get(target)
+                if not isinstance(seed, dict) or not isinstance(block, dict):
+                    reporter.error(
+                        "forward-test-seed-operation-closure",
+                        "{}.artifacts".format(path),
+                        "{} / {} must bind one seed and one requirement body".format(
+                            capability, target
+                        ),
+                    )
+                    continue
+                if normalize_contract_text(
+                    str(block.get("body", ""))
+                ) != normalize_contract_text(
+                    str(seed.get("behavior", ""))
+                ):
+                    reporter.error(
+                        "forward-test-seed-behavior",
+                        "{}.artifacts".format(path),
+                        "{} / {} requirement body must equal the normalized seed behavior".format(
+                            capability, target
+                        ),
+                    )
+                obligations = seed.get("scenario_obligations", [])
+                if block.get("scenarios") != obligations:
+                    reporter.error(
+                        "forward-test-scenario-closure",
+                        "{}.artifacts".format(path),
+                        "{} / {} Scenario titles must exactly equal the seed obligations".format(
+                            capability, target
+                        ),
+                    )
+            if operation_name == "ADDED" and target in main_requirements:
+                reporter.error(
+                    "forward-test-base-operation-conflict",
+                    "{}.artifacts".format(path),
+                    "{} ADDED requirement already exists in the main spec".format(
+                        target
+                    ),
+                )
+            if operation_name == "REMOVED":
+                removed_block = parsed_removed_by_name.get(
+                    str(operation.get("requirement"))
+                )
+                if (
+                    not isinstance(removed_block, dict)
+                    or removed_block.get("reason")
+                    != operation.get("reason")
+                    or removed_block.get("migration")
+                    != operation.get("migration")
+                ):
+                    reporter.error(
+                        "forward-test-removed-contract",
+                        "{}.artifacts".format(path),
+                        "REMOVED Reason/Migration must exactly match the roadmap operation",
+                    )
+            base_requirement = (
+                operation.get("from")
+                if operation_name == "RENAMED"
+                else rename_sources_by_target.get(target, target)
+                if operation_name == "MODIFIED"
+                else operation.get("requirement")
+                if operation_name == "REMOVED"
+                else target
+            )
+            if (
+                operation_name in {"MODIFIED", "REMOVED", "RENAMED"}
+                and str(base_requirement) not in main_requirements
+            ):
+                reporter.error(
+                    "forward-test-base-requirement-missing",
+                    "{}.artifacts".format(path),
+                    "{} operation target is absent from the main spec".format(
+                        operation_name
+                    ),
+                )
+
+
+def _forward_archive_contract(
+    phase: str,
+    outline: Dict[str, Any],
+    outline_change: Dict[str, Any],
+    full_change: Dict[str, Any],
+    roadmap: Dict[str, Any],
+) -> Dict[str, Any]:
+    change = (
+        outline_change if phase == "historical-comparison" else full_change
+    )
+    effects = {
+        impact.get("capability"): impact.get("capability_effect")
+        for impact in change.get("capability_impacts", [])
+        if isinstance(impact, dict)
+        and isinstance(impact.get("capability"), str)
+    }
+    capability_source = (
+        outline.get("capabilities", [])
+        if phase == "historical-comparison"
+        else roadmap.get("capabilities", [])
+    )
+    purposes = {
+        capability.get("id"): capability.get("purpose")
+        for capability in capability_source
+        if isinstance(capability, dict)
+        and capability.get("id") in effects
+    }
+    return {
+        "capability_effects": effects,
+        "purpose_seeds": purposes,
+    }
+
+
 def validate_forward_tests(
     forward_tests: Any,
     required_historical_candidates: Set[str],
@@ -2895,6 +3322,7 @@ def validate_forward_tests(
     source_index: Dict[str, Any],
     roadmap: Dict[str, Any],
     reporter: Reporter,
+    replay: bool = False,
 ) -> bool:
     """Validate replayable root/middle/high-risk OpenSpec forward-test evidence."""
     before = len(reporter.issues)
@@ -2930,6 +3358,7 @@ def validate_forward_tests(
                 "artifacts",
                 "artifact_set_sha256",
                 "validation",
+                "archive_replay",
                 "source_fidelity",
                 "evidence_sha256",
             },
@@ -3141,8 +3570,7 @@ def validate_forward_tests(
             if kind == "delta-spec" and not (
                 relative_path.startswith(change_prefix + "specs/")
                 and relative_path.endswith("/spec.md")
-                and len(Path(relative_path).parts)
-                > len(Path(change_prefix).parts) + 1
+                and len(Path(relative_path).parts) == 6
             ):
                 reporter.error(
                     "forward-test-delta-spec-path",
@@ -3198,6 +3626,182 @@ def validate_forward_tests(
                 "forward-test-artifact-set-digest",
                 "{}.artifact_set_sha256".format(path),
                 "must bind every replayable artifact path and content digest",
+            )
+        _validate_forward_delta_contract(
+            phase,
+            change_name,
+            outline_change if isinstance(outline_change, dict) else {},
+            full_change if isinstance(full_change, dict) else {},
+            valid_artifacts,
+            reporter,
+            path,
+        )
+        archive_contract = _forward_archive_contract(
+            phase,
+            outline,
+            outline_change if isinstance(outline_change, dict) else {},
+            full_change if isinstance(full_change, dict) else {},
+            roadmap,
+        )
+        try:
+            expected_post_state_sha = expected_forward_post_state_sha256(
+                valid_artifacts,
+                change_name,
+                archive_contract,
+            )
+        except (OpenSpecExecutionError, ValueError) as error:
+            expected_post_state_sha = ""
+            reporter.error(
+                "forward-test-expected-post-state",
+                "{}.archive_replay".format(path),
+                str(error),
+            )
+        archive_replay = entry.get("archive_replay")
+        archive_path = "{}.archive_replay".format(path)
+        if not isinstance(archive_replay, dict):
+            reporter.error("type", archive_path, "must be an object")
+            archive_replay = {}
+        _reject_unknown(
+            archive_replay,
+            {
+                "status",
+                "command",
+                "post_validation_command",
+                "purpose_remediation_required",
+                "purpose_remediation",
+                "raw_archive_post_state_sha256",
+                "raw_archive_closed_world_sha256",
+                "remediated_closed_world_sha256",
+                "expected_post_state_sha256",
+            },
+            reporter,
+            archive_path,
+        )
+        if archive_replay.get("status") != "PASS":
+            reporter.error(
+                "forward-test-archive-status",
+                "{}.status".format(archive_path),
+                "must be PASS and is independently replayed in strict validation",
+            )
+        if archive_replay.get("command") != [
+            "openspec",
+            "archive",
+            change_name,
+            "-y",
+            "--json",
+        ]:
+            reporter.error(
+                "forward-test-archive-command",
+                "{}.command".format(archive_path),
+                "must record the fixed archive replay command",
+            )
+        if archive_replay.get("post_validation_command") != [
+            "openspec",
+            "validate",
+            "--specs",
+            "--strict",
+            "--json",
+        ]:
+            reporter.error(
+                "forward-test-post-spec-command",
+                "{}.post_validation_command".format(archive_path),
+                "must record the fixed post-archive strict spec command",
+            )
+        expected_remediation = sorted(
+            capability
+            for capability, effect in archive_contract[
+                "capability_effects"
+            ].items()
+            if effect == "introduce"
+        )
+        if (
+            archive_replay.get("purpose_remediation_required")
+            != expected_remediation
+        ):
+            reporter.error(
+                "forward-test-purpose-remediation",
+                "{}.purpose_remediation_required".format(archive_path),
+                "must list exactly the introduced capabilities whose tool-generated Purpose is remediated from roadmap purpose seeds",
+            )
+        remediation_records = archive_replay.get(
+            "purpose_remediation"
+        )
+        if not isinstance(remediation_records, list) or [
+            record.get("capability")
+            for record in remediation_records
+            if isinstance(record, dict)
+        ] != expected_remediation:
+            reporter.error(
+                "forward-test-purpose-remediation-records",
+                "{}.purpose_remediation".format(archive_path),
+                "must contain one ordered auditable remediation record per introduced capability",
+            )
+        else:
+            for record_index, record in enumerate(remediation_records):
+                if not isinstance(record, dict) or set(record) != {
+                    "capability",
+                    "path",
+                    "action",
+                    "input_sha256",
+                    "purpose_seed_sha256",
+                    "output_sha256",
+                }:
+                    reporter.error(
+                        "forward-test-purpose-remediation-record",
+                        "{}.purpose_remediation[{}]".format(
+                            archive_path, record_index
+                        ),
+                        "record fields must exactly describe the Purpose patch and input/output hashes",
+                    )
+                    continue
+                if (
+                    record.get("action")
+                    != "replace-tool-generated-purpose"
+                    or record.get("path")
+                    != "openspec/specs/{}/spec.md".format(
+                        record.get("capability")
+                    )
+                    or any(
+                        not isinstance(record.get(field), str)
+                        or not re.fullmatch(
+                            r"[0-9a-f]{64}", record[field]
+                        )
+                        for field in (
+                            "input_sha256",
+                            "purpose_seed_sha256",
+                            "output_sha256",
+                        )
+                    )
+                ):
+                    reporter.error(
+                        "forward-test-purpose-remediation-record",
+                        "{}.purpose_remediation[{}]".format(
+                            archive_path, record_index
+                        ),
+                        "record action/path/digests are invalid",
+                    )
+        for digest_field in (
+            "raw_archive_post_state_sha256",
+            "raw_archive_closed_world_sha256",
+            "remediated_closed_world_sha256",
+        ):
+            if not re.fullmatch(
+                r"[0-9a-f]{64}",
+                str(archive_replay.get(digest_field, "")),
+            ):
+                reporter.error(
+                    "forward-test-archive-state-digest",
+                    "{}.{}".format(archive_path, digest_field),
+                    "must bind the raw/remediated closed-world archive state",
+                )
+        if (
+            archive_replay.get("expected_post_state_sha256")
+            != expected_post_state_sha
+        ):
+            reporter.error(
+                "forward-test-post-state-digest",
+                "{}.expected_post_state_sha256".format(archive_path),
+                "must bind the exact independently computed post-archive state",
             )
 
         validation = entry.get("validation")
@@ -3297,6 +3901,61 @@ def validate_forward_tests(
                     "{}.raw_report_json".format(validation_path),
                     "raw OpenSpec JSON must contain exactly the target change with valid=true/issues=[] and totals 1 passed, 0 failed",
                 )
+        if replay:
+            try:
+                replayed = replay_forward_workspace(
+                    valid_artifacts,
+                    expected_artifact_set,
+                    change_name,
+                    str(roadmap.get("openspec", {}).get("version", "")),
+                    archive_contract,
+                )
+            except (OpenSpecExecutionError, OSError, ValueError) as error:
+                reporter.error(
+                    "forward-test-replay-failed",
+                    validation_path,
+                    str(error),
+                )
+            else:
+                if (
+                    isinstance(parsed_report, dict)
+                    and semantic_report(
+                        replayed["change_validation"]["report"]
+                    )
+                    != semantic_report(parsed_report)
+                ):
+                    reporter.error(
+                        "forward-test-replay-report-mismatch",
+                        "{}.raw_report_json".format(validation_path),
+                        "saved report differs semantically from a fresh fixed-command replay after removing only duration/root fields",
+                    )
+                if (
+                    archive_replay.get("expected_post_state_sha256")
+                    != replayed["expected_post_state_sha256"]
+                    or archive_replay.get(
+                        "purpose_remediation_required"
+                    )
+                    != list(replayed["purpose_remediation_required"])
+                    or archive_replay.get("purpose_remediation")
+                    != list(replayed["purpose_remediation"])
+                    or archive_replay.get(
+                        "raw_archive_post_state_sha256"
+                    )
+                    != replayed["raw_archive_post_state_sha256"]
+                    or archive_replay.get(
+                        "raw_archive_closed_world_sha256"
+                    )
+                    != replayed["raw_archive_closed_world_sha256"]
+                    or archive_replay.get(
+                        "remediated_closed_world_sha256"
+                    )
+                    != replayed["remediated_closed_world_sha256"]
+                ):
+                    reporter.error(
+                        "forward-test-archive-replay-mismatch",
+                        archive_path,
+                        "fresh archive replay does not match the saved post-state/remediation contract",
+                    )
 
         fidelity = entry.get("source_fidelity")
         fidelity_path = "{}.source_fidelity".format(path)
@@ -3746,6 +4405,7 @@ def validate_selection_evidence(
     roadmap: Dict[str, Any],
     source_index: Dict[str, Any],
     reporter: Reporter,
+    replay_forward: bool = False,
 ) -> None:
     if not isinstance(evidence, dict):
         reporter.error("type", "selection_evidence", "must be an object")
@@ -4153,6 +4813,7 @@ def validate_selection_evidence(
         source_index,
         roadmap,
         reporter,
+        replay=replay_forward,
     )
     forward_evaluation_ok = validate_forward_test_evaluation(
         evidence.get("forward_test_evaluation"),
@@ -4225,7 +4886,10 @@ def validate_selection_evidence(
 
 
 def validate_roadmap(
-    roadmap: Dict[str, Any], source_index: Dict[str, Any], strict: bool = False
+    roadmap: Dict[str, Any],
+    source_index: Dict[str, Any],
+    strict: bool = False,
+    replay_forward: Optional[bool] = None,
 ) -> Dict[str, Any]:
     reporter = Reporter()
     _reject_unknown(
@@ -4763,6 +5427,20 @@ def validate_roadmap(
                         "to",
                         "migration_constraint",
                     }
+                elif op_name == "REMOVED":
+                    _require_text(
+                        operation, "requirement", reporter, op_path
+                    )
+                    _require_text(operation, "reason", reporter, op_path)
+                    _require_text(
+                        operation, "migration", reporter, op_path
+                    )
+                    allowed_op_keys = {
+                        "op",
+                        "requirement",
+                        "reason",
+                        "migration",
+                    }
                 else:
                     _require_text(operation, "requirement", reporter, op_path)
                     allowed_op_keys = {"op", "requirement"}
@@ -5123,7 +5801,17 @@ def validate_roadmap(
                 if seed_name:
                     seed_names.append(seed_name)
                     seeds_by_name[seed_name] = seed
-                _require_text(seed, "behavior", reporter, seed_path)
+                behavior = _require_text(
+                    seed, "behavior", reporter, seed_path
+                )
+                if behavior and not re.search(
+                    r"\b(?:SHALL|MUST)\b", behavior
+                ):
+                    reporter.error(
+                        "non-normative-requirement-seed",
+                        "{}.behavior".format(seed_path),
+                        "must contain the independent normative token SHALL or MUST",
+                    )
                 scenarios = _as_list(
                     seed.get("scenario_obligations"),
                     reporter,
@@ -5134,6 +5822,29 @@ def validate_roadmap(
                         "missing-scenario-obligation",
                         "{}.scenario_obligations".format(seed_path),
                         "must include at least one scenario obligation",
+                    )
+                valid_scenarios: List[str] = []
+                for scenario_index, scenario in enumerate(scenarios):
+                    scenario_path = "{}.scenario_obligations[{}]".format(
+                        seed_path, scenario_index
+                    )
+                    if (
+                        not isinstance(scenario, str)
+                        or not scenario.strip()
+                        or scenario != scenario.strip()
+                    ):
+                        reporter.error(
+                            "invalid-scenario-obligation",
+                            scenario_path,
+                            "must be trimmed non-empty text",
+                        )
+                        continue
+                    valid_scenarios.append(scenario)
+                if len(valid_scenarios) != len(set(valid_scenarios)):
+                    reporter.error(
+                        "duplicate-scenario-obligation",
+                        "{}.scenario_obligations".format(seed_path),
+                        "scenario obligations must be unique",
                     )
                 validate_refs(
                     seed.get("source_refs"),
@@ -5150,6 +5861,7 @@ def validate_roadmap(
             impact = impact_by_capability.get(cap_id, {})
             effect = impact.get("capability_effect")
             expected_targets: List[str] = []
+            target_operations: Dict[str, List[str]] = {}
             for operation in impact.get("requirement_ops", []):
                 if not isinstance(operation, dict):
                     continue
@@ -5162,10 +5874,15 @@ def validate_roadmap(
                     target = None
                 if isinstance(target, str) and target:
                     expected_targets.append(target)
+                    target_operations.setdefault(target, []).append(
+                        str(op_name)
+                    )
             duplicate_targets = sorted(
                 name
                 for name, count in Counter(expected_targets).items()
                 if count > 1
+                and sorted(target_operations.get(name, []))
+                != ["MODIFIED", "RENAMED"]
             )
             if duplicate_targets:
                 reporter.error(
@@ -5968,6 +6685,9 @@ def validate_roadmap(
         roadmap,
         source_index,
         reporter,
+        replay_forward=(
+            strict if replay_forward is None else replay_forward
+        ),
     )
     return reporter.report(strict)
 

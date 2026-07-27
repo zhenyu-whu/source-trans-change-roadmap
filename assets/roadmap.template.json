@@ -10,11 +10,9 @@
   "roadmap_id": "example-roadmap",
   "title": "Example roadmap",
   "lens": "vertical-slice",
-  "planning_profile": "decision-engine",
+  "planning_profile": "generic",
   "stage_order": [
-    "p0",
-    "p1",
-    "post-mvp"
+    "p0"
   ],
   "stage_gates": [],
   "openspec": {
@@ -145,7 +143,7 @@
             "requirement_seeds": [
               {
                 "name": "Expose the example",
-                "behavior": "The system exposes the documented outcome.",
+                "behavior": "The system SHALL expose the documented outcome.",
                 "scenario_obligations": [
                   "Successful use",
                   "Rejected invalid input"
@@ -200,38 +198,23 @@
       "source_refs": []
     }
   ],
-  "milestones": [],
-  "deferred": [],
-  "phase_guardrails": [
+  "milestones": [
     {
-      "id": "p0-list-fixture-boundary",
-      "current_stage": "p0",
-      "allowed": [
-        "Bootstrap deterministic list fixtures"
+      "id": "p0-complete",
+      "title": "P0 behavior complete",
+      "stage": "p0",
+      "outcome": "The example behavior is observable and independently verified.",
+      "changes": [
+        "add-example-behavior"
       ],
-      "deferred_stage": "p1",
-      "deferred": [
-        "Interactive list maintenance"
+      "verification": [
+        "Archive the change and verify the source-defined outcome."
       ],
-      "high_risk_permissions": [
-        "List mutation remains behind P1 high-risk permissions"
-      ],
-      "fixture_policy": {
-        "resource": "list",
-        "mode": "bootstrap-only",
-        "interactive_maintenance": false
-      },
-      "permission_boundary": {
-        "stage": "p1",
-        "protected_operations": [
-          "list-mutation",
-          "credential-management",
-          "high-risk-switches"
-        ]
-      },
       "source_refs": []
     }
   ],
+  "deferred": [],
+  "phase_guardrails": [],
   "coverage": {
     "assignments": [],
     "notes": [

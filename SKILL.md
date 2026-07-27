@@ -20,7 +20,8 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - Require a direct `behavior-baseline` edge at `specs-synced` or `archived` before a later change
   touches a capability.
 - Model delivery-stage transitions with `phase-gate` / `outcome-verified` edges. A later stage is
-  blocked until current evidence attests every change in the preceding milestone.
+  blocked until every required predecessor is actually archived and an outcome receipt binds the
+  archived change, current main specs, and the gate's supplemental evidence checks.
 - Preserve content-addressed outline-summary → atomic operation → seed refinement links. Never
   compress several selected obligations into one broad requirement.
 - Record the skill name, full nested-repository commit, schema version, and deterministic runtime
@@ -34,6 +35,14 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - Generate artifacts only after resolving current source excerpts and live main specs.
 - Preserve historical A/B forward-test artifacts and raw CLI JSON separately from revised-winner
   expansion tests. Independent quality FAIL is evidence, not a result to rewrite as PASS.
+- Replay each representative through baseline spec validation, strict change validation, real
+  disposable archive, exact raw post-state capture, deterministic Purpose remediation, and strict
+  post-spec validation. Cache only internally recomputed artifact bytes and the exact CLI version.
+- Treat this representative replay as local synthetic-baseline evidence. It does not prove the
+  cumulative dependency chain; after real artifacts exist, replay the roadmap in dependency order
+  so each archived post-state becomes the next change's baseline.
+- The trusted renderer/replay backend is POSIX-only and fails closed elsewhere. All output writes,
+  reads, and stale deletions traverse pinned directory descriptors with no-follow semantics.
 
 ## Read before work
 
@@ -45,7 +54,9 @@ Read:
 
 Use `assets/roadmap-outline.template.json` for candidate outlines,
 `assets/roadmap.template.json` for the winner, and the evaluation/selection templates for evidence
-shape. Scripts are authoritative.
+shape. The JSON templates contain digest/source placeholders and are shape examples, not directly
+valid fixtures; replace every placeholder and close all evidence before strict validation. Scripts
+are authoritative.
 
 ## Inputs
 
@@ -154,7 +165,24 @@ Give a fresh evaluator only source docs, index, anonymous valid outlines, and th
 
 Materialize each required historical test as replayable OpenSpec files: workspace config, change
 config, proposal, design, tasks, and one file per delta spec. Preserve exact artifact bytes and raw
-`openspec validate <change> --strict --json` output. When the top-two score gap is below five,
+`openspec validate <change> --strict --json` output. Then perform the fixed replay sequence:
+
+```bash
+openspec validate --specs --strict --json
+openspec validate <change> --strict --json
+openspec archive <change> -y --json
+openspec validate --specs --strict --json
+```
+
+An empty baseline spec set is valid only when the JSON totals prove zero baseline items. For
+introduced capabilities, preserve both the raw tool-generated `TBD` Purpose state and a separate,
+auditable remediation that replaces only that Purpose from the outline/roadmap capability seed.
+Bind the raw and remediated closed-world spec manifests, exact expected post-state, archive
+totals, archived artifact bytes, and the fixed OpenSpec version. A non-zero archive result is
+always failure even when it emits JSON; retain its status codes and before/after tree digests in
+the disposable-workspace error because some failures partially mutate state.
+
+When the top-two score gap is below five,
 require all three roles for both candidates. Independently record strict status and quality status;
 a historical quality failure, including one on the eventual winner, remains `FAIL` with rationale.
 
@@ -195,9 +223,11 @@ For each capability impact:
 - Use snapshot mode or `recompute-at-propose` with existence, SHA-256, and requirement-heading
   checks.
 - Map each ADDED/MODIFIED and RENAMED `to` target to exactly one same-name seed. RENAMED records a
-  migration constraint. REMOVED has no seed; retire impacts contain only REMOVED and no seeds.
+  migration constraint. REMOVED has no seed and records exact non-empty `reason` and `migration`;
+  retire impacts contain only REMOVED and no seeds.
 - Reject any cross-operation requirement identity collision: consumed bases and produced targets
-  are exclusive, rename sources/targets are unique, and a rename cannot keep the same name.
+  are exclusive, rename sources/targets are unique, and a rename cannot keep the same name. The
+  one intentional chain is `RENAMED(old→new)` followed by `MODIFIED(new)`, applied in that order.
 - Preserve compact `requirement_summaries` from native outlines, then map every full operation
   exactly once with `requirement_refinements`. An `exact` source has one operation; `split` has at
   least two; `source-correction` requires direct Must Read evidence and a QA disposition.
@@ -216,6 +246,11 @@ For each change:
 - Reject more than five.
 - More than ten atomic seeds requires `atomic_fanout_exception` with the exact count and a revised
   root forward-test obligation; do not split a coherent legacy change merely to silence guidance.
+
+When a later stage is present, derive schema-1.1 gate state from
+`assets/gate-state.template.json` and one schema-1.0 receipt per predecessor from
+`assets/outcome-receipt.template.json`. Replace every placeholder; receipts are current project
+state, not roadmap-generation claims.
 
 ### 6. Build artifact source contracts
 
@@ -244,6 +279,23 @@ binds the final change, packet, roadmap expansion, and atomic operation digests.
 winner must independently quality-PASS all three revised roles; historical winner gaps may remain
 FAIL when the revised evidence proves they were corrected.
 
+To break the initial evidence/bootstrap cycle, resolve only a declared revised
+root/middle/high-risk representative with:
+
+```bash
+python3 scripts/resolve_packet.py \
+  --root <project-root> \
+  --roadmap <winner>/roadmap.json \
+  --index <run-dir>/source-index.json \
+  --change <declared-representative> \
+  --forward-test-bootstrap \
+  --format markdown
+```
+
+This mode permits only the still-missing selection/forward-evidence closure. It remains strict on
+all other errors and warnings, source freshness, normative seeds, declared role membership, and
+live main-spec preconditions. Ordinary propose resolution never uses it.
+
 ### 7. Render the winner
 
 ```bash
@@ -266,9 +318,10 @@ Generated outputs include:
 - `render-manifest.json`
 
 The manifest owns generated payload paths by digest (without self-hashing). A later render deletes
-an obsolete generated file only when the previous manifest recorded it and it remains unchanged;
-only no-follow regular files below non-symlink parents are eligible. Edited, symlinked, and
-user-created files are preserved.
+an obsolete generated file only when the previous manifest recorded it and it remains unchanged.
+Digest reads and unlink use the pinned output-root descriptor, open every ancestor with
+`O_NOFOLLOW`, verify inode/link count, and unlink relative to the pinned parent descriptor. Edited,
+replaced, hard-linked, symlinked, and user-created files are preserved.
 
 ### 8. Resolve immediately before propose
 
@@ -283,14 +336,20 @@ python3 scripts/resolve_packet.py \
 ```
 
 Stop on any non-zero exit. The resolver replays original discovery and rejects added/deleted
-Markdown members before resolving excerpts. For a stage-gated change, it also recomputes the
-complete predecessor milestone from one attestation per required change and hashes every current
-evidence file. Missing, stale, incomplete, or drifted gate state blocks propose. Re-index/replan
-rather than searching for similar prose.
+Markdown members before resolving excerpts. For a stage-gated change, it rejects duplicate or
+unexpected gate states and proves the complete predecessor milestone from authoritative state:
+each requirement gate is exactly `archived`, the active change is absent, exactly one real dated
+archive exists, archived deltas match roadmap operations, current main specs reflect those
+operations, strict spec validation passes, and one byte-bound outcome receipt supplies every
+declared supplemental check. Self-attestation and `strict-validation` as a supplemental evidence
+kind are rejected. Missing, stale, incomplete, or drifted gate state blocks propose.
+Re-index/replan rather than searching for similar prose.
 
 Read resolved material in proposal → specs → design → tasks order, including all three read classes,
 resolution notes, and each seed's direct evidence. Use the exact
-change/capability/requirement-operation mapping.
+change/capability/requirement-operation mapping. For MODIFIED and RENAMED operations, carry the
+current full requirement block and exact Scenario names; for REMOVED, carry reason/migration and
+the expected absence descriptor.
 Then invoke `openspec-propose`.
 
 After generation:
@@ -319,9 +378,12 @@ Do not finish until:
 - Every non-removal operation and seed has a one-to-one name match.
 - Main-spec/source resolvers pass against current files.
 - Required historical roles and revised-winner root/middle/high-risk roles are preserved as
-  replayable files with raw strict JSON and independent verdicts.
+  replayable files with raw strict JSON, real archive/post validation, raw/remediated closed-world
+  state digests, auditable Purpose remediation, and independent verdicts.
 - `expansion_verified` is true only after projection, compatibility, refinement, historical
   comparison, and revised-expansion checks all close.
+- Before calling the roadmap sequence complete, cumulative replay has proven every dependency-order
+  baseline transition; local representative replay alone is explicitly labeled provisional.
 
 Report selected outline, rejected alternatives, vetoes, borrow record, warnings, source digest,
 OpenSpec version, output paths, and next ready change.
