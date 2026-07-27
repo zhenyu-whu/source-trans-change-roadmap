@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import binascii
 import copy
 import hashlib
 import json
@@ -5079,6 +5080,7 @@ def validate_roadmap(
             "on_mismatch",
             "required_checks",
             "captured_at",
+            "snapshots",
         },
         reporter,
         "main_specs_baseline",
@@ -5118,9 +5120,6 @@ def validate_roadmap(
             "main_specs_baseline.required_checks",
             "must contain exactly {}".format(", ".join(sorted(RECOMPUTE_CHECKS))),
         )
-    if main_specs_mode == "snapshot":
-        _require_text(main_specs, "captured_at", reporter, "main_specs_baseline")
-
     source_digest = _require_text(roadmap, "source_set_digest", reporter, "$")
     if source_digest and source_digest != source_index.get("source_set_digest"):
         reporter.error(
@@ -5234,6 +5233,160 @@ def validate_roadmap(
             read_sections=read_sections,
             registry=provenance_registry,
         )
+
+    initial_spec_snapshots: Dict[str, Dict[str, Any]] = {}
+    initial_spec_requirements: Dict[
+        str, Dict[str, Dict[str, Any]]
+    ] = {}
+    snapshot_items = _as_list(
+        main_specs.get("snapshots", []),
+        reporter,
+        "main_specs_baseline.snapshots",
+    )
+    for snapshot_index, snapshot in enumerate(snapshot_items):
+        snapshot_path = "main_specs_baseline.snapshots[{}]".format(
+            snapshot_index
+        )
+        if not isinstance(snapshot, dict):
+            reporter.error("type", snapshot_path, "must be an object")
+            continue
+        _reject_unknown(
+            snapshot,
+            {
+                "capability",
+                "spec_path",
+                "sha256",
+                "content_base64",
+            },
+            reporter,
+            snapshot_path,
+        )
+        capability_id = _require_text(
+            snapshot, "capability", reporter, snapshot_path
+        )
+        snapshot_spec_path = _require_text(
+            snapshot, "spec_path", reporter, snapshot_path
+        )
+        snapshot_sha = _require_text(
+            snapshot, "sha256", reporter, snapshot_path
+        )
+        encoded = _require_text(
+            snapshot, "content_base64", reporter, snapshot_path
+        )
+        for field_name, normalized_value in (
+            ("capability", capability_id),
+            ("spec_path", snapshot_spec_path),
+            ("sha256", snapshot_sha),
+            ("content_base64", encoded),
+        ):
+            raw_value = snapshot.get(field_name)
+            if (
+                isinstance(raw_value, str)
+                and raw_value != normalized_value
+            ):
+                reporter.error(
+                    "main-spec-baseline-snapshot-format",
+                    "{}.{}".format(snapshot_path, field_name),
+                    "must not contain leading or trailing whitespace",
+                )
+        if capability_id in initial_spec_snapshots:
+            reporter.error(
+                "duplicate-main-spec-baseline-snapshot",
+                "{}.capability".format(snapshot_path),
+                capability_id,
+            )
+            continue
+        initial_spec_snapshots[capability_id] = snapshot
+        capability = capabilities.get(capability_id)
+        if capability is None:
+            reporter.error(
+                "unknown-main-spec-baseline-capability",
+                "{}.capability".format(snapshot_path),
+                capability_id,
+            )
+        elif capability.get("lifecycle") != "existing":
+            reporter.error(
+                "unexpected-new-capability-baseline-snapshot",
+                "{}.capability".format(snapshot_path),
+                "only present brownfield capabilities may carry initial spec bytes",
+            )
+        expected_snapshot_path = "{}/{}/spec.md".format(
+            spec_root.rstrip("/"), capability_id
+        )
+        if (
+            snapshot_spec_path
+            and snapshot_spec_path != expected_snapshot_path
+        ):
+            reporter.error(
+                "main-spec-baseline-snapshot-path",
+                "{}.spec_path".format(snapshot_path),
+                "expected '{}'".format(expected_snapshot_path),
+            )
+        if (
+            snapshot_sha
+            and re.fullmatch(r"[0-9a-f]{64}", snapshot_sha) is None
+        ):
+            reporter.error(
+                "main-spec-baseline-snapshot-digest",
+                "{}.sha256".format(snapshot_path),
+                "must be a lowercase SHA-256 digest",
+            )
+        try:
+            raw_snapshot = base64.b64decode(
+                encoded.encode("ascii"), validate=True
+            )
+        except (UnicodeEncodeError, ValueError, binascii.Error) as error:
+            reporter.error(
+                "main-spec-baseline-snapshot-base64",
+                "{}.content_base64".format(snapshot_path),
+                str(error),
+            )
+            continue
+        actual_snapshot_sha = hashlib.sha256(raw_snapshot).hexdigest()
+        if snapshot_sha and snapshot_sha != actual_snapshot_sha:
+            reporter.error(
+                "main-spec-baseline-snapshot-digest",
+                "{}.sha256".format(snapshot_path),
+                "snapshot bytes digest is {}, not {}".format(
+                    actual_snapshot_sha, snapshot_sha
+                ),
+            )
+        try:
+            snapshot_text = raw_snapshot.decode("utf-8")
+        except UnicodeDecodeError as error:
+            reporter.error(
+                "main-spec-baseline-snapshot-utf8",
+                "{}.content_base64".format(snapshot_path),
+                str(error),
+            )
+            continue
+        parsed_snapshot = parse_main_spec(snapshot_text)
+        if parsed_snapshot["errors"]:
+            reporter.error(
+                "main-spec-baseline-snapshot-invalid",
+                snapshot_path,
+                "; ".join(parsed_snapshot["errors"]),
+            )
+            continue
+        if is_placeholder_purpose(parsed_snapshot["purpose"]):
+            reporter.error(
+                "main-spec-baseline-snapshot-placeholder-purpose",
+                snapshot_path,
+                "initial main spec Purpose must be substantive",
+            )
+        if not parsed_snapshot["requirements"]:
+            reporter.error(
+                "main-spec-baseline-snapshot-empty",
+                snapshot_path,
+                (
+                    "an existing OpenSpec 1.6 capability baseline must "
+                    "contain at least one requirement"
+                ),
+            )
+        initial_spec_requirements[capability_id] = {
+            requirement["name"]: requirement
+            for requirement in parsed_snapshot["requirements"]
+        }
 
     changes_list = _as_list(roadmap.get("changes"), reporter, "changes")
     changes: Dict[str, Dict[str, Any]] = {}
@@ -5513,10 +5666,32 @@ def validate_roadmap(
                     _require_text(
                         operation, "requirement", reporter, op_path
                     )
-                    _require_text(operation, "reason", reporter, op_path)
-                    _require_text(
-                        operation, "migration", reporter, op_path
-                    )
+                    for metadata_field in ("reason", "migration"):
+                        _require_text(
+                            operation,
+                            metadata_field,
+                            reporter,
+                            op_path,
+                        )
+                        metadata_value = operation.get(metadata_field)
+                        if (
+                            isinstance(metadata_value, str)
+                            and (
+                                metadata_value != metadata_value.strip()
+                                or "\n" in metadata_value
+                                or "\r" in metadata_value
+                            )
+                        ):
+                            reporter.error(
+                                "removed-metadata-format",
+                                "{}.{}".format(
+                                    op_path, metadata_field
+                                ),
+                                (
+                                    "must be one trimmed single-line string "
+                                    "for exact archived-delta binding"
+                                ),
+                            )
                     allowed_op_keys = {
                         "op",
                         "requirement",
@@ -6126,6 +6301,231 @@ def validate_roadmap(
         dependencies_by_change,
         reporter,
     )
+
+    expected_snapshot_capabilities = {
+        capability_id
+        for capability_id, capability in capabilities.items()
+        if capability.get("lifecycle") == "existing"
+        and capability_id in cap_history
+    }
+    if expected_snapshot_capabilities:
+        _require_text(
+            main_specs,
+            "captured_at",
+            reporter,
+            "main_specs_baseline",
+        )
+    if set(initial_spec_snapshots) != expected_snapshot_capabilities:
+        reporter.error(
+            "main-spec-baseline-snapshot-closure",
+            "main_specs_baseline.snapshots",
+            (
+                "snapshots must exactly cover touched existing "
+                "capabilities; expected {}, actual {}"
+            ).format(
+                sorted(expected_snapshot_capabilities),
+                sorted(initial_spec_snapshots),
+            ),
+        )
+
+    cumulative_requirement_names: Dict[str, List[str]] = {
+        capability_id: (
+            []
+            if capability.get("lifecycle") == "new"
+            else list(initial_spec_requirements[capability_id])
+        )
+        for capability_id, capability in capabilities.items()
+        if capability.get("lifecycle") == "new"
+        or capability_id in initial_spec_requirements
+    }
+    for roadmap_change in sorted(
+        (
+            item
+            for item in changes_list
+            if isinstance(item, dict)
+            and isinstance(item.get("order"), int)
+        ),
+        key=lambda item: item["order"],
+    ):
+        change_name = roadmap_change.get("name")
+        for impact in roadmap_change.get("capability_impacts", []):
+            if not isinstance(impact, dict):
+                continue
+            capability_id = impact.get("capability")
+            current_names = cumulative_requirement_names.get(
+                capability_id
+            )
+            if current_names is None:
+                continue
+            apply_priority = {
+                "RENAMED": 0,
+                "REMOVED": 1,
+                "MODIFIED": 2,
+                "ADDED": 3,
+            }
+            ordered_operations = sorted(
+                enumerate(impact.get("requirement_ops", [])),
+                key=lambda indexed: (
+                    apply_priority.get(
+                        indexed[1].get("op")
+                        if isinstance(indexed[1], dict)
+                        else "",
+                        10**9,
+                    ),
+                    indexed[0],
+                ),
+            )
+            for operation_index, operation in ordered_operations:
+                if not isinstance(operation, dict):
+                    continue
+                operation_name = operation.get("op")
+                if operation_name == "ADDED":
+                    requirement = operation.get("requirement")
+                    if isinstance(requirement, str):
+                        if requirement in current_names:
+                            reporter.error(
+                                "requirement-add-base-collision",
+                                (
+                                    "changes.{}.capability_impacts.{}."
+                                    "requirement_ops[{}]"
+                                ).format(
+                                    change_name,
+                                    capability_id,
+                                    operation_index,
+                                ),
+                                (
+                                    "ADDED requirement already exists in "
+                                    "the cumulative roadmap baseline"
+                                ),
+                            )
+                        else:
+                            current_names.append(requirement)
+                elif operation_name == "REMOVED":
+                    requirement = operation.get("requirement")
+                    if isinstance(requirement, str):
+                        if requirement not in current_names:
+                            reporter.error(
+                                "requirement-remove-base-missing",
+                                (
+                                    "changes.{}.capability_impacts.{}."
+                                    "requirement_ops[{}]"
+                                ).format(
+                                    change_name,
+                                    capability_id,
+                                    operation_index,
+                                ),
+                                (
+                                    "REMOVED requirement is absent from "
+                                    "the cumulative roadmap baseline"
+                                ),
+                            )
+                        else:
+                            current_names.remove(requirement)
+                elif operation_name == "MODIFIED":
+                    requirement = operation.get("requirement")
+                    if (
+                        isinstance(requirement, str)
+                        and requirement not in current_names
+                    ):
+                        reporter.error(
+                            "requirement-modify-base-missing",
+                            (
+                                "changes.{}.capability_impacts.{}."
+                                "requirement_ops[{}]"
+                            ).format(
+                                change_name,
+                                capability_id,
+                                operation_index,
+                            ),
+                            (
+                                "MODIFIED requirement is absent from the "
+                                "cumulative roadmap baseline"
+                            ),
+                        )
+                elif operation_name == "RENAMED":
+                    old_name = operation.get("from")
+                    new_name = operation.get("to")
+                    if (
+                        isinstance(old_name, str)
+                        and old_name not in current_names
+                    ):
+                        reporter.error(
+                            "requirement-rename-source-missing",
+                            (
+                                "changes.{}.capability_impacts.{}."
+                                "requirement_ops[{}]"
+                            ).format(
+                                change_name,
+                                capability_id,
+                                operation_index,
+                            ),
+                            (
+                                "RENAMED source is absent from the "
+                                "cumulative roadmap baseline"
+                            ),
+                        )
+                        continue
+                    if (
+                        isinstance(new_name, str)
+                        and new_name in current_names
+                    ):
+                        reporter.error(
+                            "requirement-rename-target-collision",
+                            (
+                                "changes.{}.capability_impacts.{}."
+                                "requirement_ops[{}]"
+                            ).format(
+                                change_name,
+                                capability_id,
+                                operation_index,
+                            ),
+                            (
+                                "RENAMED target already exists in the "
+                                "cumulative roadmap baseline"
+                            ),
+                        )
+                        continue
+                    if isinstance(old_name, str):
+                        current_names.remove(old_name)
+                    if isinstance(new_name, str):
+                        current_names.append(new_name)
+            effect = impact.get("capability_effect")
+            if (
+                effect == "retire"
+                and isinstance(openspec.get("version"), str)
+                and re.fullmatch(
+                    r"1\.6(?:\.\d+)?", openspec["version"]
+                )
+            ):
+                reporter.error(
+                    (
+                        "retire-last-requirement-unsupported"
+                        if not current_names
+                        else "retire-partial-removal-unsupported"
+                    ),
+                    "changes.{}.capability_impacts.{}".format(
+                        change_name, capability_id
+                    ),
+                    (
+                        "OpenSpec 1.6.x has no executable whole-capability "
+                        "retirement operation; deleting the final requirement "
+                        "fails archive validation, while a partial REMOVED "
+                        "change must use capability_effect=evolve"
+                    ),
+                )
+            elif not current_names:
+                reporter.error(
+                    "last-requirement-removal-unsupported",
+                    "changes.{}.capability_impacts.{}".format(
+                        change_name, capability_id
+                    ),
+                    (
+                        "OpenSpec 1.6 cannot archive a capability to a "
+                        "zero-requirement main spec; retain at least one "
+                        "requirement or redesign an explicitly supported "
+                        "whole-spec retirement workflow"
+                    ),
+                )
 
     last_touch_edges: Set[Tuple[str, str]] = set()
     for history in cap_history.values():

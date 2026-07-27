@@ -23,6 +23,7 @@
     "mode": "recompute-at-propose",
     "spec_root": "openspec/specs",
     "on_mismatch": "stop-and-replan",
+    "snapshots": [],
     "required_checks": [
       "capability-spec-existence",
       "content-sha256",

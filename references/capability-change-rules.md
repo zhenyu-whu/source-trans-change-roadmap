@@ -38,7 +38,8 @@ Keep the spec-level effect separate from requirement-level delta operations.
 
 - `introduce`: create a capability spec that is absent from live main specs.
 - `evolve`: change a capability spec that is present in live main specs.
-- `retire`: remove behavior from a capability spec that is present in live main specs.
+- `retire`: reserve the intent to remove an entire capability when the pinned OpenSpec runtime
+  supports an executable whole-spec retirement workflow.
 
 `requirement_ops`:
 
@@ -47,9 +48,16 @@ Keep the spec-level effect separate from requirement-level delta operations.
 - `REMOVED`, with exact non-empty `reason` and `migration`
 - `RENAMED`, with explicit `from`, `to`, and `migration_constraint`
 
-An `introduce` impact may contain only `ADDED`. A `retire` impact contains only `REMOVED`.
+An `introduce` impact may contain only `ADDED`. A future executable `retire` impact may contain
+only `REMOVED`.
 Each ADDED/MODIFIED target and RENAMED `to` target maps to exactly one same-name seed; REMOVED
 maps to no seed. No seed may exist without a matching non-removal operation.
+
+OpenSpec 1.6.x cannot archive a spec with zero requirements and has no whole-capability delete
+operation. Therefore every `retire` impact fails before artifact generation under 1.6.x. A partial
+REMOVED change uses `capability_effect: evolve`; an evolve change that would leave zero
+requirements also fails before replay. Never use `--skip-specs` plus manual file deletion to
+simulate retirement.
 
 Within one capability impact, each requirement identity belongs to one operation only. Treat
 MODIFIED as consuming and producing the same identity, REMOVED and RENAMED.from as consuming a
@@ -62,6 +70,10 @@ One ordered exception is legal: adjacent `RENAMED(old→new)` followed immediate
 final seed and exact Scenario list belong to `new`. Reverse order, an intervening operation,
 duplicate claims, and any third operation claiming either identity fail in roadmap validation,
 resolver preconditions, and replay closure.
+
+Without that adjacent MODIFIED, RENAMED is heading-only: at propose time the `new` seed's normalized
+behavior and exact Scenario titles must equal the live `old` block, while the handoff preserves its
+complete raw body.
 
 Native compact outlines preserve content-addressed requirement summaries. Full roadmaps map every
 summary to same-change, same-capability, same-operation-type atomic operations, and every operation
@@ -117,8 +129,16 @@ Record one `main_specs_baseline`:
 - `recompute-at-propose`: re-read live spec existence, digest, and requirement headings immediately
   before propose.
 
-Use `stop-and-replan` on mismatch. For each impact, record `expected_base.state`,
-`expected_base.spec_path`, and snapshot digest when applicable.
+For every capability whose lifecycle is `existing` and that is touched anywhere in the roadmap,
+embed exactly one complete before-image in `main_specs_baseline.snapshots[]` with `capability`,
+canonical `spec_path`, SHA-256, and exact UTF-8 bytes encoded as strict Base64. `captured_at` is
+required when this set is non-empty. The snapshot set must equal the touched-existing capability
+set; all-new roadmaps may omit both `snapshots` and `captured_at`. A new capability's inferred
+baseline is the empty requirement sequence.
+
+Use `stop-and-replan` on mismatch. On the first brownfield touch, the live file SHA-256 must still
+equal its embedded before-image even in `recompute-at-propose` mode. For each impact, record
+`expected_base.state`, `expected_base.spec_path`, and snapshot digest when applicable.
 
 For a new capability:
 
@@ -171,17 +191,22 @@ capability/operation keys, and requires every dependency of an archived overlay 
 with its declared stage gate applicable. Optional roadmap changes without an archive are skipped;
 optional archived changes are authoritative and cannot be ignored.
 
-Fold discovered deltas in canonical roadmap order and each change's declared operation order.
-Compare current main specs only with the cumulative last-touch result: ADDED/MODIFIED are exact
-blocks, REMOVED is absent, a rename from a known exact block produces an exact renamed block, and a
-rename from an unknown baseline requires old absent/new present until a later MODIFIED makes the
-target exact. This prevents a legitimate later overlay from being compared with every superseded
-historical block. Every touched capability must retain a readable canonical UTF-8 main spec;
-REMOVED means the named requirement is absent, not that the entire capability file or untouched
-requirements may disappear. Reject placeholder Purpose values with the shared Purpose predicate.
-Invalid UTF-8 is a structured failure with change/capability/path identity. The complete
-archive-set digest contains every discovered roadmap archive, including independent overlays whose
-`order` is higher than the current target.
+Start each cumulative fold from the complete ordered embedded before-image for a touched existing
+capability, or from an empty ordered sequence for a new capability. Fold changes in canonical
+roadmap order and, within each change, the real OpenSpec 1.6 application order
+`RENAMED → REMOVED → MODIFIED → ADDED`. Unknown rename/modify/remove sources fail closed; there is
+no presence-only state. A pure rename changes only the heading and appends the target at the end,
+matching OpenSpec 1.6; a following MODIFIED supplies the exact replacement block.
+
+Compare the current main spec with the complete folded result: requirement order, name set, and
+every normalized raw requirement block must match exactly. This preserves untouched brownfield
+requirements and rejects unplanned requirements on introduced capabilities. REMOVED requires only
+its named requirement to be absent and its archived `reason`/`migration` to match the roadmap
+operation exactly by identity, independent of block order. Metadata is trimmed, single-line, and
+Unicode-codepoint exact. Every touched capability retains a readable canonical UTF-8 main spec and
+a substantive Purpose. Invalid UTF-8 and enumerate/stat races are structured failures. The
+complete archive-set digest contains every discovered roadmap archive, including independent
+overlays whose `order` is higher than the current target.
 
 It then runs strict spec validation and reruns every supplemental `required_evidence` check through
 an externally selected verifier whose absolute executable and SHA-256 are pinned by a policy
@@ -260,4 +285,6 @@ Recognize structural headings, RENAMED `FROM`/`TO`, and REMOVED metadata only ou
 fences. Support backtick and tilde fences with Markdown's marker-length closing rule; a shorter
 inner marker cannot close a longer outer fence. Each REMOVED block contains exactly one non-empty
 `**Reason**:` and one non-empty `**Migration**:` before its first real Scenario, both outside
-fences. Fenced examples remain raw body text and never create operations or satisfy metadata.
+fences. Both values are trimmed single-line strings and archive comparison is exact without
+Unicode normalization. Fenced examples remain raw body text and never create operations or satisfy
+metadata.

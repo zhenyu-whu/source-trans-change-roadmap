@@ -206,17 +206,27 @@ Refinement kinds:
 Source-correction sections must be `required` coverage linked to that capability.
 
 Every non-removal operation has one same-name seed and the refinement stores its exact digest.
-REMOVED has no seed and must carry exact, non-empty `reason` and `migration` strings; its emitted
-delta block uses exactly one canonical `**Reason**:` and one `**Migration**:` line before the first
-Scenario. Structural headings and metadata count only outside properly length-matched backtick or
-tilde Markdown fences. Leading/trailing whitespace in any requirement identity fails before
-matching.
+REMOVED has no seed and must carry exact, non-empty, trimmed, single-line `reason` and `migration`
+strings; its emitted delta block uses exactly one canonical `**Reason**:` and one
+`**Migration**:` line before the first Scenario. Archived metadata is compared by requirement
+identity, independent of block order, with exact Unicode codepoints and no normalization.
+Structural headings and metadata count only outside properly length-matched backtick or tilde
+Markdown fences. Leading/trailing whitespace in any requirement identity fails before matching.
+
+`retire` remains an enum value for a future OpenSpec runtime with an executable whole-capability
+retirement operation. OpenSpec 1.6.x has no such operation and rejects a zero-requirement spec, so
+every `retire` impact fails before artifact generation. Partial REMOVED impacts use `evolve`, and
+an evolve fold that reaches zero requirements also fails.
 
 Operation identities are exclusive except for the adjacent ordered chain
 `RENAMED(old→new)` immediately followed by `MODIFIED(new)`. The baseline contains `old`, the rename
 applies first, and the MODIFIED block/seed supplies the exact final body and Scenario titles for
 `new`. Reverse order, separated declarations, duplicate claims, and third claims on `old` or `new`
 fail in roadmap validation, resolver preconditions, and replay closure.
+
+A RENAMED operation without adjacent MODIFIED is heading-only. At propose resolution, its target
+seed's normalized behavior and exact Scenario-title sequence must equal the live source block; the
+handoff carries that complete raw block as the post-rename body.
 
 For preserved outline v1, there is no summary prose to invent. The source slot digest binds:
 
@@ -237,6 +247,43 @@ expand to multiple ADDED blocks. Native v1.2 historical entries and all revised-
 use exact operation closure.
 
 ## Dependencies, lifecycle, and sizing
+
+`main_specs_baseline` binds the complete pre-roadmap state needed for brownfield replay:
+
+```json
+{
+  "mode": "recompute-at-propose",
+  "spec_root": "openspec/specs",
+  "on_mismatch": "stop-and-replan",
+  "required_checks": [
+    "capability-spec-existence",
+    "content-sha256",
+    "requirement-headings"
+  ],
+  "captured_at": "2026-07-27T00:00:00Z",
+  "snapshots": [
+    {
+      "capability": "existing-capability",
+      "spec_path": "openspec/specs/existing-capability/spec.md",
+      "sha256": "<SHA-256 of exact decoded bytes>",
+      "content_base64": "<strict Base64 of the complete UTF-8 spec.md>"
+    }
+  ]
+}
+```
+
+`snapshots` defaults to `[]`. It contains exactly one entry for every `lifecycle: existing`
+capability touched by any roadmap change, and no entry for a new or untouched capability.
+`captured_at` is required only when that set is non-empty. Each decoded snapshot must match its
+digest/path, parse as a canonical main spec, have a substantive Purpose, and retain requirements in
+source order with their exact normalized raw blocks. A new capability has an inferred empty
+ordered requirement baseline.
+
+`recompute-at-propose` still checks live existence, SHA-256, and headings. At the first touch of an
+existing capability, the live SHA-256 must equal the embedded snapshot or resolution stops and
+requires replanning. Later archived touches are checked by cumulative replay rather than by
+comparing the live post-state with the original snapshot. All-new roadmaps may omit both
+`snapshots` and `captured_at`.
 
 Dependency:
 
@@ -572,21 +619,26 @@ required change; and every other real archive belonging to the roadmap is discov
 canonical `order` is higher than the propose target. An already archived target fails. Optional
 changes without archives are skipped, but optional archives are validated and included. Every
 discovered archive independently closes its delta capability/operation set against its roadmap
-change, has no active twin, and contributes its tree digest to the complete archive-set digest.
+change, binds each REMOVED reason/migration exactly by requirement identity, has no active twin,
+and contributes its tree digest to the complete archive-set digest.
 Every declared dependency of an archived overlay must also be archived, and a phase-gated overlay
 cannot cross a gate that is not applicable to the current target.
 
-The resolver then folds discovered deltas by canonical roadmap order and declared operation order.
-It compares the current main specs with cumulative last-touch semantics rather than comparing each
-historical block with the final file: ADDED/MODIFIED require the exact final block, REMOVED requires
-absence, known RENAMED blocks transform exactly, and unknown-baseline RENAMED requires source
-absence/target presence until a later MODIFIED supplies an exact body. Main Purpose values use the
-same placeholder predicate as roadmap/live-base validation, so long `FIXME:`/`TODO:`/`XXX:`
-directives fail. Every touched capability must retain a readable canonical UTF-8 main spec:
+The resolver starts each touched capability from its complete ordered snapshot, or from an inferred
+empty sequence for a new capability. It folds discovered deltas by canonical roadmap order and the
+actual OpenSpec 1.6 operation order `RENAMED → REMOVED → MODIFIED → ADDED`. RENAMED, MODIFIED, and
+REMOVED require an exactly known source; unknown-baseline presence is never accepted. A pure rename
+changes only the heading and moves the target to the end as OpenSpec 1.6 does; an adjacent later
+MODIFIED replaces that exact renamed block.
+
+The current main spec must have exactly the folded requirement order, name set, and normalized raw
+blocks. Extra greenfield requirements, missing or drifted untouched brownfield requirements,
+source/target rename drift, and order drift fail. Main Purpose values use the same placeholder
+predicate as roadmap/live-base validation, so long `FIXME:`/`TODO:`/`XXX:` directives fail.
 REMOVED authorizes absence of its named requirement, not deletion of the whole spec or untouched
-requirements. Invalid UTF-8 in an archive delta or current main returns a structured
-change/capability/path failure. `openspec validate --specs --strict --json` must pass with the fixed
-version.
+requirements. Every touched capability retains a readable canonical UTF-8 main spec. Invalid
+UTF-8 and archive enumerate/stat races return structured change/capability/path failures.
+`openspec validate --specs --strict --json` must pass with the fixed version.
 Missing state, stale roadmap, receipt/evidence/revision drift, verifier failure, operation drift,
 dependency drift, or cumulative main-spec drift returns `phase_gate_precondition_failure`. The old
 schema-1.0 self-attestation path is disabled.

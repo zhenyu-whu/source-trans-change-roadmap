@@ -14,7 +14,11 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - Keep capabilities, changes, milestones, and enablers distinct.
 - Express every capability impact as `introduce`, `evolve`, or `retire`; express requirement
   operations separately as ADDED/MODIFIED/REMOVED/RENAMED.
-- Record a live main-spec snapshot or require propose-time recomputation.
+- For every touched existing capability, embed one complete content-addressed main-spec
+  before-image; infer an empty ordered baseline for new capabilities. All-new roadmaps may omit
+  snapshots.
+- Under OpenSpec 1.6.x, reject every `retire` impact and every evolve fold that removes the last
+  requirement. Partial removal is `evolve`; never simulate retirement with manual spec deletion.
 - Model only behavior changes under default `spec-driven`; embed no-delta work as enablers.
 - Use typed direct dependencies. Reject cycles and redundant transitive edges.
 - Require a direct `behavior-baseline` edge at `specs-synced` or `archived` before a later change
@@ -230,15 +234,19 @@ For each capability impact:
 
 - Separate `capability_effect` from `requirement_ops`.
 - Record `expected_base` state/path/digest.
-- Use snapshot mode or `recompute-at-propose` with existence, SHA-256, and requirement-heading
-  checks.
+- Make `main_specs_baseline.snapshots` exactly cover touched existing capabilities. Each entry binds
+  capability, canonical path, SHA-256, and strict-Base64 complete UTF-8 bytes; require
+  `captured_at` when non-empty. In `recompute-at-propose`, still require the first-touch live SHA to
+  equal that before-image.
 - Map each ADDED/MODIFIED and RENAMED `to` target to exactly one same-name seed. RENAMED records a
-  migration constraint. REMOVED has no seed and records exact non-empty `reason` and `migration`;
-  retire impacts contain only REMOVED and no seeds.
+  migration constraint. REMOVED has no seed and records exact trimmed single-line `reason` and
+  `migration`; archived metadata must match by identity without Unicode normalization.
 - Reject any cross-operation requirement identity collision: consumed bases and produced targets
   are exclusive, rename sources/targets are unique, and a rename cannot keep the same name. The
   one intentional chain is adjacent `RENAMED(old→new)` followed immediately by `MODIFIED(new)`,
   applied in that order; reverse, separated, duplicate, or third claims on either identity fail.
+  Without MODIFIED, require the target seed to match the live source body and Scenario titles and
+  preserve the complete raw block.
 - Preserve compact `requirement_summaries` from native outlines, then map every full operation
   exactly once with `requirement_refinements`. An `exact` source has one operation; `split` has at
   least two; `source-correction` requires direct Must Read evidence and a QA disposition.
@@ -365,12 +373,16 @@ archive exists, and archived deltas match roadmap operations. It discovers every
 roadmap change other than the propose target—including independent overlays whose canonical order
 is higher than the target—and requires each archived overlay's declared dependencies to be
 archived. It folds all discovered deltas in canonical roadmap
-and operation order, compares only the cumulative last-touch state with current main specs, rejects
-missing touched capability specs and placeholder Purpose directives, and includes every discovered
-archive tree in the complete archive-set digest. A REMOVED operation makes its requirement absent;
-it does not silently authorize deletion of the entire capability spec or untouched requirements.
-Invalid UTF-8 in archived deltas or current main specs is a structured failure. Strict spec
-validation must pass. Every receipt binds that complete digest, and
+order and OpenSpec 1.6 application order `RENAMED → REMOVED → MODIFIED → ADDED`. It starts from the
+complete ordered brownfield snapshot or an inferred empty greenfield baseline; unknown
+rename/modify/remove sources fail. Current requirement order, name set, and every normalized raw
+block must exactly equal the complete fold, so extra greenfield requirements and missing/drifted
+untouched brownfield requirements fail. Pure rename changes only the heading and moves the target
+to the end; an adjacent MODIFIED then replaces the exact block. It rejects missing touched specs
+and placeholder Purpose directives and includes every discovered archive tree in the complete
+archive-set digest. A REMOVED operation makes only its requirement absent and its archived
+reason/migration must exactly match the roadmap operation. Invalid UTF-8 and archive stat races are
+structured failures. Strict spec validation must pass. Every receipt binds that complete digest, and
 each supplemental check is rerun by the exact externally pinned verifier against the canonical
 evidence envelope and exact 40/64-hex revision bound by receipt, evidence, verifier CLI input, and
 verifier JSON output. A missing or relative trust-policy path fails closed. Self-attestation and
@@ -410,7 +422,8 @@ Do not finish until:
 - Every assignment exactly matches the validated provenance registry.
 - Every seed has direct evidence.
 - Every non-removal operation and seed has a one-to-one name match.
-- Main-spec/source resolvers pass against current files.
+- Touched-existing snapshots close exactly, first-touch live SHA matches, and main-spec/source
+  resolvers pass against current files.
 - Required historical roles and revised-winner root/middle/high-risk roles are preserved as
   replayable files with raw strict JSON, real archive/post validation, raw/remediated closed-world
   state digests, auditable Purpose remediation, and independent verdicts.
