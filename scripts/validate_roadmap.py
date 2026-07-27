@@ -2311,6 +2311,7 @@ def roadmap_outline_projection(
     preserved_evidence_by_change: Dict[str, Set[str]] = {}
     corrected_sections_by_change: Dict[str, Set[str]] = {}
     corrected_capability_links: Dict[str, Set[str]] = {}
+    corrected_coverage_classifications: Dict[str, str] = {}
     if legacy_projection:
         preserved_changes = _list_or_empty(
             preserved_outline.get("changes", [])
@@ -2363,6 +2364,20 @@ def roadmap_outline_projection(
                 corrected_capability_links.setdefault(
                     section_id, set()
                 ).add(capability_id)
+            classification_before = correction.get(
+                "coverage_classification_before"
+            )
+            classification_after = correction.get(
+                "coverage_classification_after"
+            )
+            if (
+                isinstance(section_id, str)
+                and classification_before in COVERAGE_CLASSES
+                and classification_after in COVERAGE_CLASSES
+            ):
+                corrected_coverage_classifications[
+                    section_id
+                ] = classification_before
     coverage_by_class: Dict[str, List[str]] = {
         category: [] for category in COVERAGE_CLASSES
     }
@@ -2378,11 +2393,20 @@ def roadmap_outline_projection(
             continue
         section_id = assignment.get("section_id")
         classification = assignment.get("classification")
+        projected_classification = (
+            corrected_coverage_classifications.get(
+                section_id, classification
+            )
+            if legacy_projection
+            else classification
+        )
         if (
             isinstance(section_id, str)
-            and classification in coverage_by_class
+            and projected_classification in coverage_by_class
         ):
-            coverage_by_class[classification].append(section_id)
+            coverage_by_class[projected_classification].append(
+                section_id
+            )
             capability_ids = _list_or_empty(
                 assignment.get("capabilities", [])
             )
@@ -2838,6 +2862,13 @@ def _validate_legacy_source_evidence_corrections(
     winner_links = winner_coverage.get("capability_links", {})
     if not isinstance(winner_links, dict):
         winner_links = {}
+    old_class_by_section: Dict[str, str] = {}
+    for classification in COVERAGE_CLASSES:
+        for section_id in _list_or_empty(
+            winner_coverage.get(classification, [])
+        ):
+            if isinstance(section_id, str):
+                old_class_by_section[section_id] = classification
     old_links = {
         section_id: {
             capability
@@ -2865,6 +2896,23 @@ def _validate_legacy_source_evidence_corrections(
         and isinstance(assignment.get("section_id"), str)
         and isinstance(assignment.get("capabilities"), list)
     }
+    new_class_by_section = {
+        assignment.get("section_id"): assignment.get(
+            "classification"
+        )
+        for assignment in roadmap_assignments
+        if isinstance(assignment, dict)
+        and isinstance(assignment.get("section_id"), str)
+        and assignment.get("classification") in COVERAGE_CLASSES
+    }
+    expected_classification_changes = {
+        section_id: (
+            old_classification,
+            new_class_by_section.get(section_id),
+        )
+        for section_id, old_classification in old_class_by_section.items()
+        if new_class_by_section.get(section_id) != old_classification
+    }
     removed_links = {
         (section_id, capability)
         for section_id, capabilities in old_links.items()
@@ -2891,6 +2939,9 @@ def _validate_legacy_source_evidence_corrections(
     recorded_additions: Set[Tuple[str, str]] = set()
     recorded_link_additions: Set[Tuple[str, str]] = set()
     recorded_link_changes: Dict[Tuple[str, str], Set[str]] = {}
+    recorded_classification_changes: Dict[
+        str, Tuple[str, str]
+    ] = {}
     seen_records: Set[Tuple[str, str, str]] = set()
     record_capabilities: Dict[Tuple[str, str], Set[str]] = {}
     for index, correction in enumerate(corrections):
@@ -2911,6 +2962,8 @@ def _validate_legacy_source_evidence_corrections(
                 "uses",
                 "seed_names",
                 "coverage_link_added",
+                "coverage_classification_before",
+                "coverage_classification_after",
                 "rationale",
                 "disposition",
                 "delta_sha256",
@@ -2933,6 +2986,84 @@ def _validate_legacy_source_evidence_corrections(
         read_class = _require_text(
             correction, "read_class", reporter, correction_path
         )
+        has_classification_before = (
+            "coverage_classification_before" in correction
+        )
+        has_classification_after = (
+            "coverage_classification_after" in correction
+        )
+        owns_classification_change = False
+        classification_before: Optional[str] = None
+        classification_after: Optional[str] = None
+        if has_classification_before != has_classification_after:
+            reporter.error(
+                "legacy-source-evidence-classification-pair",
+                correction_path,
+                "coverage classification before/after must be both present or both absent",
+            )
+        elif has_classification_before:
+            classification_before = _require_text(
+                correction,
+                "coverage_classification_before",
+                reporter,
+                correction_path,
+            )
+            classification_after = _require_text(
+                correction,
+                "coverage_classification_after",
+                reporter,
+                correction_path,
+            )
+            if (
+                classification_before not in COVERAGE_CLASSES
+                or classification_after not in COVERAGE_CLASSES
+                or classification_before == classification_after
+            ):
+                reporter.error(
+                    "legacy-source-evidence-classification-values",
+                    correction_path,
+                    "coverage classification must name two distinct known classes",
+                )
+            elif (
+                classification_before,
+                classification_after,
+            ) != ("related", "required"):
+                reporter.error(
+                    "legacy-source-evidence-classification-promotion",
+                    correction_path,
+                    "source-evidence corrections may only promote related to required",
+                )
+            else:
+                expected_classification = (
+                    expected_classification_changes.get(section_id)
+                )
+                actual_classification = (
+                    classification_before,
+                    classification_after,
+                )
+                if expected_classification != actual_classification:
+                    reporter.error(
+                        "legacy-source-evidence-classification-mismatch",
+                        correction_path,
+                        "must exactly describe the observed legacy-to-full coverage classification diff",
+                    )
+                elif section_id in recorded_classification_changes:
+                    reporter.error(
+                        "duplicate-legacy-source-evidence-classification",
+                        correction_path,
+                        "each reclassified section must have exactly one correction owner",
+                    )
+                else:
+                    recorded_classification_changes[
+                        section_id
+                    ] = actual_classification
+                    owns_classification_change = True
+                    if read_class != "must-read":
+                        reporter.error(
+                            "legacy-source-evidence-classification-read-class",
+                            "{}.read_class".format(correction_path),
+                            "promotion to required must be consumed as must-read",
+                        )
         _require_text(
             correction, "rationale", reporter, correction_path
         )
@@ -3174,6 +3305,16 @@ def _validate_legacy_source_evidence_corrections(
             recorded_link_changes.setdefault(
                 (section_id, capability), set()
             ).add(change_name)
+        if (
+            coverage_link_added is True
+            or owns_classification_change
+        ):
+            if capability not in new_links.get(section_id, set()):
+                reporter.error(
+                    "legacy-source-evidence-classification-owner",
+                    "{}.capability".format(correction_path),
+                    "an accountable classification owner must be linked by the final coverage assignment",
+                )
             capability_record = next(
                 (
                     item
@@ -3198,7 +3339,7 @@ def _validate_legacy_source_evidence_corrections(
                 reporter.error(
                     "legacy-source-evidence-capability-binding",
                     correction_path,
-                    "an added coverage capability link must bind the same section in capability source_refs",
+                    "an added link or classification owner must bind the same section and read class in capability source_refs",
                 )
         link_pair = (section_id, capability)
         if (
@@ -3207,11 +3348,12 @@ def _validate_legacy_source_evidence_corrections(
                 coverage_link_added is True
                 and link_pair in expected_link_additions
             )
+            and not owns_classification_change
         ):
             reporter.error(
                 "unexpected-legacy-source-evidence-correction",
                 correction_path,
-                "must describe a new evidence section or an exact additive coverage capability link",
+                "must describe a new evidence section, exact additive capability link, or exact related-to-required promotion",
             )
         expected_delta_digest = _canonical_digest(
             {
@@ -3289,6 +3431,18 @@ def _validate_legacy_source_evidence_corrections(
             "coverage_link_added must record every and only additive capability link; expected {}, recorded {}".format(
                 sorted(expected_link_additions),
                 sorted(recorded_link_additions),
+            ),
+        )
+    if (
+        recorded_classification_changes
+        != expected_classification_changes
+    ):
+        reporter.error(
+            "legacy-source-evidence-classification-closure",
+            path,
+            "must record every and only coverage classification promotion; expected {}, recorded {}".format(
+                sorted(expected_classification_changes.items()),
+                sorted(recorded_classification_changes.items()),
             ),
         )
     for link_pair in expected_link_additions:

@@ -307,8 +307,11 @@ and coverage capability link in `source_evidence_corrections`. Bind the current 
 digest, exact artifact uses, exact affected seeds, rationale, disposition, and correction digest.
 For a corrected seed, use a `source-correction` requirement refinement that cites the same section
 as direct Must Read evidence. An added coverage link also requires the capability's own matching
-source reference. The validator rejects deletions, reclassification, incomplete bindings, and
-unrecorded additions.
+source reference. If QA promotes an existing `related` section to `required`, record the exact old
+and new classes on one and only one accountable correction; the
+projection restores the old class when checking the preserved winner. The validator rejects
+deletions, downgrades, incomplete bindings, duplicate owners, and unrecorded additions or
+promotions.
 
 Validate the full winner:
 

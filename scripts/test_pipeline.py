@@ -7319,6 +7319,7 @@ print(json.dumps({
             if item["section_id"] == section_id
         )
         assignment["capabilities"].append(capability_id)
+        assignment["classification"] = "required"
         capability = next(
             item
             for item in full["capabilities"]
@@ -7328,9 +7329,39 @@ print(json.dumps({
             self.ref(
                 "Technical constraints",
                 "capability",
-                "related-read",
+                "must-read",
             )
         )
+        full_change = next(
+            change
+            for change in full["changes"]
+            if change["name"] == change_name
+        )
+        artifact_contracts = [
+            full_change["artifact_brief"]["proposal"][
+                "source_contract"
+            ],
+            full_change["artifact_brief"]["design"][
+                "source_contract"
+            ],
+            full_change["artifact_brief"]["tasks"][
+                "source_contract"
+            ],
+            *[
+                spec["source_contract"]
+                for spec in full_change["artifact_brief"]["specs"]
+                if spec["capability"] == capability_id
+            ],
+        ]
+        for contract in artifact_contracts:
+            technical_ref = next(
+                ref
+                for ref in contract["related_read"]
+                if ref["section_id"] == section_id
+            )
+            contract["related_read"].remove(technical_ref)
+            technical_ref["read_class"] = "must-read"
+            contract["must_read"].append(technical_ref)
 
         selection = full["selection_evidence"]
         winner = next(
@@ -7393,11 +7424,6 @@ print(json.dumps({
             }
         )
 
-        full_change = next(
-            change
-            for change in full["changes"]
-            if change["name"] == change_name
-        )
         winner_impacts = {
             impact["capability"]: impact
             for impact in winner_change["capability_impacts"]
@@ -7425,10 +7451,12 @@ print(json.dumps({
             "capability": capability_id,
             "section_id": section_id,
             "content_sha256": technical["content_sha256"],
-            "read_class": "related-read",
+            "read_class": "must-read",
             "uses": ["proposal", "specs", "design", "tasks"],
             "seed_names": [],
             "coverage_link_added": True,
+            "coverage_classification_before": "related",
+            "coverage_classification_after": "required",
             "rationale": (
                 "Independent QA identified omitted technical context."
             ),
@@ -7472,6 +7500,165 @@ print(json.dumps({
         )
         report = validate_roadmap(full, self.index, strict=True)
         self.assertTrue(report["valid"], report)
+
+        missing_pair = copy.deepcopy(full)
+        missing_pair_correction = missing_pair[
+            "selection_evidence"
+        ]["outline_compatibility"]["source_evidence_corrections"][0]
+        missing_pair_correction.pop(
+            "coverage_classification_after"
+        )
+        missing_pair_correction["delta_sha256"] = _canonical_digest(
+            {
+                key: value
+                for key, value in missing_pair_correction.items()
+                if key != "delta_sha256"
+            }
+        )
+        missing_pair_report = validate_roadmap(
+            missing_pair, self.index, strict=True
+        )
+        self.assertIn(
+            "legacy-source-evidence-classification-pair",
+            {
+                issue["code"]
+                for issue in missing_pair_report["issues"]
+            },
+        )
+
+        wrong_before = copy.deepcopy(full)
+        wrong_before_correction = wrong_before[
+            "selection_evidence"
+        ]["outline_compatibility"]["source_evidence_corrections"][0]
+        wrong_before_correction[
+            "coverage_classification_before"
+        ] = "deferred"
+        wrong_before_correction["delta_sha256"] = _canonical_digest(
+            {
+                key: value
+                for key, value in wrong_before_correction.items()
+                if key != "delta_sha256"
+            }
+        )
+        wrong_before_report = validate_roadmap(
+            wrong_before, self.index, strict=True
+        )
+        self.assertIn(
+            "legacy-source-evidence-classification-promotion",
+            {
+                issue["code"]
+                for issue in wrong_before_report["issues"]
+            },
+        )
+
+        missing_owner = copy.deepcopy(full)
+        missing_owner_correction = missing_owner[
+            "selection_evidence"
+        ]["outline_compatibility"]["source_evidence_corrections"][0]
+        missing_owner_correction.pop(
+            "coverage_classification_before"
+        )
+        missing_owner_correction.pop(
+            "coverage_classification_after"
+        )
+        missing_owner_correction["delta_sha256"] = _canonical_digest(
+            {
+                key: value
+                for key, value in missing_owner_correction.items()
+                if key != "delta_sha256"
+            }
+        )
+        missing_owner_report = validate_roadmap(
+            missing_owner, self.index, strict=True
+        )
+        self.assertIn(
+            "legacy-source-evidence-classification-closure",
+            {
+                issue["code"]
+                for issue in missing_owner_report["issues"]
+            },
+        )
+
+        unlinked_owner = copy.deepcopy(full)
+        unlinked_assignment = next(
+            item
+            for item in unlinked_owner["coverage"]["assignments"]
+            if item["section_id"] == section_id
+        )
+        unlinked_assignment["capabilities"].remove(capability_id)
+        unlinked_correction = unlinked_owner[
+            "selection_evidence"
+        ]["outline_compatibility"]["source_evidence_corrections"][0]
+        unlinked_correction["coverage_link_added"] = False
+        unlinked_correction["delta_sha256"] = _canonical_digest(
+            {
+                key: value
+                for key, value in unlinked_correction.items()
+                if key != "delta_sha256"
+            }
+        )
+        unlinked_reporter = Reporter()
+        _validate_legacy_source_evidence_corrections(
+            [unlinked_correction],
+            unlinked_owner,
+            winner,
+            self.index,
+            unlinked_reporter,
+            "source_evidence_corrections",
+        )
+        self.assertIn(
+            "legacy-source-evidence-classification-owner",
+            {issue["code"] for issue in unlinked_reporter.issues},
+        )
+
+        digest_tamper = copy.deepcopy(full)
+        digest_tamper[
+            "selection_evidence"
+        ]["outline_compatibility"]["source_evidence_corrections"][0][
+            "coverage_classification_after"
+        ] = "related"
+        digest_tamper_report = validate_roadmap(
+            digest_tamper, self.index, strict=True
+        )
+        self.assertIn(
+            "legacy-source-evidence-correction-digest",
+            {
+                issue["code"]
+                for issue in digest_tamper_report["issues"]
+            },
+        )
+
+        duplicate_owner = copy.deepcopy(full)
+        duplicate_correction = copy.deepcopy(
+            duplicate_owner["selection_evidence"][
+                "outline_compatibility"
+            ]["source_evidence_corrections"][0]
+        )
+        duplicate_correction["disposition"] = (
+            "A forged second owner for the same promotion."
+        )
+        duplicate_correction["delta_sha256"] = _canonical_digest(
+            {
+                key: value
+                for key, value in duplicate_correction.items()
+                if key != "delta_sha256"
+            }
+        )
+        duplicate_owner["selection_evidence"][
+            "outline_compatibility"
+        ]["source_evidence_corrections"].append(
+            duplicate_correction
+        )
+        duplicate_owner_report = validate_roadmap(
+            duplicate_owner, self.index, strict=True
+        )
+        self.assertIn(
+            "duplicate-legacy-source-evidence-classification",
+            {
+                issue["code"]
+                for issue in duplicate_owner_report["issues"]
+            },
+        )
 
         invalid_paths = (
             (

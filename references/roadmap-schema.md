@@ -461,6 +461,8 @@ winner. Keep the winner bytes immutable and record each additive evidence delta:
   "uses": ["specs"],
   "seed_names": ["Maintain one editable Draft per flow"],
   "coverage_link_added": true,
+  "coverage_classification_before": "related",
+  "coverage_classification_after": "required",
   "rationale": "Independent QA identified omitted direct authority.",
   "disposition": "Accepted without rewriting the preserved winner.",
   "delta_sha256": "<digest excluding this field>"
@@ -468,13 +470,18 @@ winner. Keep the winner bytes immutable and record each additive evidence delta:
 ```
 
 The validator derives the real legacy-to-full differences. Original evidence and capability links
-cannot be removed, coverage classes cannot change, and every new evidence section and capability
-link must be recorded exactly. `uses` and `seed_names` must equal the actual artifact placements.
-A corrected seed must also bind the section through its content-addressed
+cannot be removed. Independent QA may promote `related` evidence to `required` by recording both
+`coverage_classification_before` and
+`coverage_classification_after` on exactly one accountable correction. Omitting both fields means
+that section's class is unchanged; partial pairs, downgrades, duplicate owners, and unrecorded
+classification changes fail. Every new evidence section and capability link must also be recorded
+exactly. `uses` and `seed_names` must equal the actual artifact placements. A corrected seed must
+also bind the section through its content-addressed
 `source-correction` refinement and QA disposition. The projection removes only those validated
-additions before comparing with the preserved winner; unknown, missing, duplicate, misplaced,
-stale, or digest-drifted records fail closed. When `coverage_link_added` is true, the capability's
-own source references must bind the same section and read class.
+additions and restores validated pre-promotion classes before comparing with the preserved winner;
+unknown, missing, duplicate, misplaced, stale, or digest-drifted records fail closed. When
+`coverage_link_added` is true, the capability's own source references must bind the same section
+and read class.
 
 ## Selection and forward-test evidence
 
