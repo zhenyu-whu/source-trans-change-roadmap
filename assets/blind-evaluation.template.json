@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "kind": "blind-outline-evaluation",
+  "candidates": [
+    {
+      "anonymous_id": "A",
+      "vetoes": [],
+      "scores": {
+        "source_fidelity": 0,
+        "capability_quality": 0,
+        "change_sizing": 0,
+        "dependency_quality": 0,
+        "propose_readiness": 0,
+        "usability": 0
+      },
+      "weighted_total": 0,
+      "strengths": [],
+      "weaknesses": [],
+      "required_corrections": [],
+      "coverage_risk": "",
+      "lifecycle_risk": "",
+      "forward_test": ""
+    }
+  ],
+  "selected_candidate": "",
+  "selection_rationale": "",
+  "required_corrections": [],
+  "confidence": ""
+}

@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "kind": "openspec-roadmap-outline",
+  "anonymous_id": "A",
+  "source_set_digest": "<source-index digest>",
+  "openspec": {
+    "version": "1.6.0",
+    "schema": "spec-driven"
+  },
+  "main_specs_mode": "recompute-at-propose",
+  "capabilities": [
+    {
+      "id": "example-behavior",
+      "title": "Example behavior",
+      "purpose": "Define one observable outcome.",
+      "lifecycle": "new",
+      "introduced_by": "add-example-behavior"
+    }
+  ],
+  "changes": [
+    {
+      "name": "add-example-behavior",
+      "order": 1,
+      "intent": "Deliver one independently verifiable behavior.",
+      "stage": "p0",
+      "depends_on": [],
+      "capability_impacts": [
+        {
+          "capability": "example-behavior",
+          "capability_effect": "introduce",
+          "requirement_ops": [
+            "ADDED"
+          ]
+        }
+      ],
+      "evidence_sections": [
+        "<section-id>"
+      ]
+    }
+  ],
+  "coverage_summary": {
+    "required": [],
+    "related": [],
+    "deferred": [],
+    "unassigned": [],
+    "capability_links": {}
+  }
+}

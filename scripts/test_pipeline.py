@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""Standard-library tests for the source-roadmap packet pipeline."""
+
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from index_sources import build_source_index
+from render_outputs import render
+from resolve_packet import _source_markdown, resolve
+from validate_roadmap import (
+    _canonical_digest,
+    roadmap_outline_projection,
+    validate_outline,
+    validate_roadmap,
+)
+
+
+class PacketPipelineTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="source-roadmap-test-", dir="/tmp"
+        )
+        self.root = Path(self.temp.name)
+        docs = self.root / "docs"
+        docs.mkdir()
+        self.source = docs / "source.md"
+        self.source.write_text(
+            """# Product baseline
+
+## Current behavior
+
+The system provides an observable example behavior.
+
+## Delivery goal
+
+The first delivery proves the behavior end to end.
+
+## Technical constraints
+
+The implementation uses generated contracts and repeatable fixtures.
+
+Historical reference: `docs/old-source.md`.
+""",
+            encoding="utf-8",
+        )
+        self.index = build_source_index(
+            self.root,
+            [self.source],
+            [("docs/old-source.md", "docs/source.md")],
+        )
+        document = self.index["documents"][0]
+        sections = {section["title"]: section for section in document["sections"]}
+
+        def ref(
+            title: str,
+            use_for: str,
+            read_class: str = "must-read",
+        ):
+            section = sections[title]
+            return {
+                "doc_id": document["doc_id"],
+                "section_id": section["section_id"],
+                "content_sha256": section["content_sha256"],
+                "use_for": use_for,
+                "read_class": read_class,
+                "rationale": "Test evidence for {}.".format(use_for),
+            }
+
+        def contract(use_for: str, must_title: str):
+            return {
+                "must_read": [ref(must_title, use_for)],
+                "related_read": [
+                    ref("Technical constraints", use_for, "related-read")
+                ],
+                "negative_and_deferred_read": [],
+                "resolution_notes": [
+                    "Use Must Read for behavior and Related Read for implementation context."
+                ],
+            }
+
+        self.ref = ref
+        self.contract = contract
+        self.roadmap = {
+            "schema_version": "1.1",
+            "kind": "openspec-change-roadmap",
+            "roadmap_id": "example-roadmap",
+            "title": "Example roadmap",
+            "lens": "vertical-slice",
+            "openspec": {"version": "1.6.0", "schema": "spec-driven"},
+            "main_specs_baseline": {
+                "mode": "recompute-at-propose",
+                "spec_root": "openspec/specs",
+                "on_mismatch": "stop-and-replan",
+                "required_checks": [
+                    "capability-spec-existence",
+                    "content-sha256",
+                    "requirement-headings",
+                ],
+            },
+            "source_set_digest": self.index["source_set_digest"],
+            "source_authority": [
+                {
+                    "doc_id": document["doc_id"],
+                    "rank": 1,
+                    "scope": "product behavior and constraints",
+                    "rationale": "The test document is the sole baseline.",
+                }
+            ],
+            "capabilities": [
+                {
+                    "id": "example-behavior",
+                    "title": "Example behavior",
+                    "purpose": "Expose one observable and testable example behavior.",
+                    "lifecycle": "new",
+                    "introduced_by": "add-example-behavior",
+                    "includes": ["Observable example outcome"],
+                    "excludes": ["Unrelated behavior"],
+                    "source_refs": [ref("Current behavior", "capability")],
+                }
+            ],
+            "changes": [
+                {
+                    "name": "add-example-behavior",
+                    "kind": "behavior-change",
+                    "order": 1,
+                    "title": "Add example behavior",
+                    "intent": "Deliver one observable example behavior end to end.",
+                    "stage": "p0",
+                    "depends_on": [],
+                    "capability_impacts": [
+                        {
+                            "capability": "example-behavior",
+                            "capability_effect": "introduce",
+                            "requirement_ops": [
+                                {
+                                    "op": "ADDED",
+                                    "requirement": "Expose the example",
+                                }
+                            ],
+                            "expected_base": {
+                                "state": "absent",
+                                "spec_path": "openspec/specs/example-behavior/spec.md",
+                                "sha256": None,
+                            },
+                        }
+                    ],
+                    "scope": {
+                        "in": ["The example behavior"],
+                        "out": ["Other product behavior"],
+                    },
+                    "enablers": ["generated-contract-foundation"],
+                    "artifact_brief": {
+                        "proposal": {
+                            "must_state": ["Keep one delivery intent."],
+                            "source_contract": contract(
+                                "proposal", "Delivery goal"
+                            ),
+                        },
+                        "specs": [
+                            {
+                                "capability": "example-behavior",
+                                "source_contract": contract(
+                                    "specs", "Current behavior"
+                                ),
+                                "requirement_seeds": [
+                                    {
+                                        "name": "Expose the example",
+                                        "behavior": "The system exposes the documented outcome.",
+                                        "scenario_obligations": [
+                                            "A valid use succeeds",
+                                            "An invalid use is rejected",
+                                        ],
+                                        "source_refs": [
+                                            ref("Current behavior", "specs")
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                        "design": {
+                            "decisions": ["Use generated contracts and fixtures."],
+                            "source_contract": contract(
+                                "design", "Technical constraints"
+                            ),
+                        },
+                        "tasks": {
+                            "acceptance": ["Exercise the end-to-end outcome."],
+                            "source_contract": contract(
+                                "tasks", "Delivery goal"
+                            ),
+                        },
+                    },
+                    "verification": ["Strict OpenSpec validation passes."],
+                    "risks": [],
+                    "open_questions": [],
+                }
+            ],
+            "enablers": [
+                {
+                    "id": "generated-contract-foundation",
+                    "title": "Generated contract foundation",
+                    "outcome": "Support the behavior without becoming a no-delta change.",
+                    "supports_changes": ["add-example-behavior"],
+                    "source_refs": [
+                        ref("Technical constraints", "enabler")
+                    ],
+                }
+            ],
+            "milestones": [
+                {
+                    "id": "p0-end-to-end",
+                    "title": "P0 end to end",
+                    "stage": "p0",
+                    "outcome": "Prove the observable behavior end to end.",
+                    "changes": ["add-example-behavior"],
+                    "verification": ["The behavior is demonstrable."],
+                    "source_refs": [ref("Delivery goal", "milestone")],
+                }
+            ],
+            "deferred": [],
+            "phase_guardrails": [],
+            "coverage": {
+                "assignments": [
+                    {
+                        "section_id": section["section_id"],
+                        "classification": (
+                            "required"
+                            if title in {"Current behavior", "Delivery goal"}
+                            else "related"
+                            if title == "Technical constraints"
+                            else "unassigned"
+                        ),
+                        "capabilities": (
+                            ["example-behavior"]
+                            if title in {"Current behavior", "Delivery goal"}
+                            else []
+                        ),
+                        "rationale": "Explicit test inventory assignment.",
+                    }
+                    for title, section in sections.items()
+                ],
+                "notes": ["Every indexed section is explicitly classified."],
+            },
+        }
+        self._refresh_selection(self.roadmap)
+
+    def _refresh_selection(self, roadmap) -> None:
+        winner = roadmap_outline_projection(roadmap, "A")
+        outlines = [winner]
+        for anonymous_id in ("B", "C"):
+            alternative = copy.deepcopy(winner)
+            alternative["anonymous_id"] = anonymous_id
+            outlines.append(alternative)
+        validations = [
+            {
+                "anonymous_id": outline["anonymous_id"],
+                "outline_sha256": _canonical_digest(outline),
+                "report": validate_outline(outline, self.index, strict=True),
+            }
+            for outline in outlines
+        ]
+        candidates = []
+        for anonymous_id, score in (("A", 5), ("B", 4), ("C", 3)):
+            candidates.append(
+                {
+                    "anonymous_id": anonymous_id,
+                    "vetoes": [],
+                    "scores": {
+                        "source_fidelity": score,
+                        "capability_quality": score,
+                        "change_sizing": score,
+                        "dependency_quality": score,
+                        "propose_readiness": score,
+                        "usability": score,
+                    },
+                    "weighted_total": score * 20,
+                    "strengths": ["A deterministic strength."],
+                    "weaknesses": ["A bounded weakness."],
+                    "required_corrections": [],
+                    "coverage_risk": "Review explicit section assignments.",
+                    "lifecycle_risk": "Review every last-touch gate.",
+                    "forward_test": "Resolve and strict-validate the representative change.",
+                }
+            )
+        roadmap["selection_evidence"] = {
+            "protocol": "anonymous-outline-v1",
+            "outlines": outlines,
+            "validations": validations,
+            "evaluation": {
+                "schema_version": "1.0",
+                "kind": "blind-outline-evaluation",
+                "candidates": candidates,
+                "selected_candidate": "A",
+                "selection_rationale": "A has the strongest blinded score.",
+                "required_corrections": [],
+                "confidence": "high",
+            },
+            "winner": {
+                "anonymous_id": "A",
+                "outline_sha256": _canonical_digest(winner),
+                "expansion_verified": True,
+            },
+            "borrow_record": [],
+        }
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_positive_pipeline_and_selection_evidence(self) -> None:
+        self.assertTrue(
+            any(item["code"] == "source_alias" for item in self.index["warnings"])
+        )
+        report = validate_roadmap(self.roadmap, self.index, strict=True)
+        self.assertTrue(report["valid"], report)
+        roadmap_path = self.root / "roadmap.json"
+        index_path = self.root / "source-index.json"
+        roadmap_path.write_text(
+            json.dumps(self.roadmap, ensure_ascii=False), encoding="utf-8"
+        )
+        index_path.write_text(
+            json.dumps(self.index, ensure_ascii=False), encoding="utf-8"
+        )
+        manifest = render(roadmap_path, index_path, self.root / "out")
+        self.assertEqual(len(manifest["packets"]), 1)
+        self.assertEqual(
+            len(
+                [
+                    item
+                    for item in manifest["selection"]
+                    if item["kind"] == "outline"
+                ]
+            ),
+            3,
+        )
+        payload = resolve(
+            self.root, self.roadmap, self.index, "add-example-behavior"
+        )
+        self.assertTrue(payload["ok"], payload)
+        seed = payload["artifacts"]["specs"][0]["requirement_seeds"][0]
+        self.assertIn("observable example", seed["sources"][0]["excerpt"])
+
+    def test_source_change_is_freshness_failure(self) -> None:
+        self.source.write_text(
+            self.source.read_text(encoding="utf-8")
+            + "\nChanged after indexing.\n",
+            encoding="utf-8",
+        )
+        payload = resolve(
+            self.root, self.roadmap, self.index, "add-example-behavior"
+        )
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error_type"], "freshness_failure")
+
+    def test_live_main_spec_precondition_fails_closed(self) -> None:
+        spec = self.root / "openspec/specs/example-behavior/spec.md"
+        spec.parent.mkdir(parents=True)
+        spec.write_text(
+            "# Example\n\n### Requirement: Existing behavior\n",
+            encoding="utf-8",
+        )
+        payload = resolve(
+            self.root, self.roadmap, self.index, "add-example-behavior"
+        )
+        self.assertFalse(payload["ok"])
+        self.assertEqual(
+            payload["error_type"], "main_specs_precondition_failure"
+        )
+
+    def test_no_delta_change_fails_fast(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        invalid["changes"][0]["capability_impacts"] = []
+        report = validate_roadmap(invalid, self.index, strict=False)
+        self.assertIn("no-delta-change", {i["code"] for i in report["issues"]})
+
+    def test_impact_effect_ops_and_snapshot_are_validated(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        impact = invalid["changes"][0]["capability_impacts"][0]
+        impact["capability_effect"] = "introduce"
+        impact["requirement_ops"] = [
+            {"op": "MODIFIED", "requirement": "Expose the example"}
+        ]
+        invalid["main_specs_baseline"]["mode"] = "snapshot"
+        invalid["main_specs_baseline"]["captured_at"] = "2026-07-27T00:00:00Z"
+        impact["expected_base"]["state"] = "present"
+        report = validate_roadmap(invalid, self.index, strict=False)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertIn("introduce-op-mismatch", codes)
+        self.assertIn("capability-base-state", codes)
+        self.assertIn("missing-main-spec-snapshot", codes)
+
+    def test_seed_requires_direct_source_refs(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        seed = invalid["changes"][0]["artifact_brief"]["specs"][0][
+            "requirement_seeds"
+        ][0]
+        seed["source_refs"] = []
+        report = validate_roadmap(invalid, self.index, strict=False)
+        self.assertIn("missing-source-ref", {i["code"] for i in report["issues"]})
+
+    def test_source_contract_read_class_is_enforced(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        ref = invalid["changes"][0]["artifact_brief"]["proposal"][
+            "source_contract"
+        ]["related_read"][0]
+        ref["read_class"] = "must-read"
+        report = validate_roadmap(invalid, self.index, strict=False)
+        self.assertIn("wrong-read-class", {i["code"] for i in report["issues"]})
+
+    def test_later_capability_touch_requires_baseline_gate(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        second = copy.deepcopy(invalid["changes"][0])
+        second["name"] = "extend-example-behavior"
+        second["order"] = 2
+        second["title"] = "Extend example behavior"
+        second["intent"] = "Extend the behavior."
+        second["depends_on"] = [
+            {
+                "change": "add-example-behavior",
+                "type": "implementation",
+                "gate": "implemented",
+                "rationale": "The base is implemented.",
+            }
+        ]
+        impact = second["capability_impacts"][0]
+        impact["capability_effect"] = "evolve"
+        impact["requirement_ops"] = [
+            {"op": "MODIFIED", "requirement": "Expose the example"}
+        ]
+        impact["expected_base"]["state"] = "present"
+        second["enablers"] = []
+        invalid["changes"].append(second)
+        invalid["milestones"][0]["changes"].append(second["name"])
+        report = validate_roadmap(invalid, self.index, strict=False)
+        self.assertIn(
+            "capability-evolution-gate", {i["code"] for i in report["issues"]}
+        )
+
+    def test_transitive_dependency_edge_is_rejected(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        for number in (2, 3):
+            capability_id = "example-behavior-{}".format(number)
+            change = copy.deepcopy(invalid["changes"][0])
+            change["name"] = "add-example-behavior-{}".format(number)
+            change["title"] = "Add example behavior {}".format(number)
+            change["order"] = number
+            change["capability_impacts"][0]["capability"] = capability_id
+            change["capability_impacts"][0]["expected_base"][
+                "spec_path"
+            ] = "openspec/specs/{}/spec.md".format(capability_id)
+            change["artifact_brief"]["specs"][0]["capability"] = capability_id
+            change["enablers"] = []
+            invalid["capabilities"].append(
+                {
+                    **copy.deepcopy(invalid["capabilities"][0]),
+                    "id": capability_id,
+                    "title": "Example {}".format(number),
+                    "introduced_by": change["name"],
+                }
+            )
+            invalid["changes"].append(change)
+        invalid["changes"][1]["depends_on"] = [
+            {
+                "change": "add-example-behavior",
+                "type": "implementation",
+                "gate": "implemented",
+                "rationale": "Direct prerequisite.",
+            }
+        ]
+        invalid["changes"][2]["depends_on"] = [
+            {
+                "change": "add-example-behavior-2",
+                "type": "implementation",
+                "gate": "implemented",
+                "rationale": "Direct prerequisite.",
+            },
+            {
+                "change": "add-example-behavior",
+                "type": "implementation",
+                "gate": "implemented",
+                "rationale": "Redundant transitive prerequisite.",
+            },
+        ]
+        report = validate_roadmap(invalid, self.index, strict=False)
+        self.assertIn(
+            "transitive-dependency-edge",
+            {i["code"] for i in report["issues"]},
+        )
+
+    def test_dependency_type_is_required_and_bounded(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        invalid["changes"][0]["depends_on"] = [
+            {
+                "change": "unknown-change",
+                "type": "temporal",
+                "gate": "implemented",
+                "rationale": "Unsupported dependency type.",
+            }
+        ]
+        report = validate_roadmap(invalid, self.index, strict=False)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertIn("invalid-dependency-type", codes)
+        self.assertIn("unknown-change-dependency", codes)
+
+    def test_sizing_exception_and_hard_cap(self) -> None:
+        oversized = copy.deepcopy(self.roadmap)
+        change = oversized["changes"][0]
+        base_capability = oversized["capabilities"][0]
+        base_spec = change["artifact_brief"]["specs"][0]
+        for number in range(2, 5):
+            capability_id = "example-behavior-{}".format(number)
+            oversized["capabilities"].append(
+                {
+                    **copy.deepcopy(base_capability),
+                    "id": capability_id,
+                    "title": "Example {}".format(number),
+                    "introduced_by": change["name"],
+                }
+            )
+            impact = copy.deepcopy(change["capability_impacts"][0])
+            impact["capability"] = capability_id
+            impact["expected_base"][
+                "spec_path"
+            ] = "openspec/specs/{}/spec.md".format(capability_id)
+            change["capability_impacts"].append(impact)
+            spec = copy.deepcopy(base_spec)
+            spec["capability"] = capability_id
+            change["artifact_brief"]["specs"].append(spec)
+        report = validate_roadmap(oversized, self.index, strict=True)
+        self.assertIn(
+            "sizing-exception-required", {i["code"] for i in report["issues"]}
+        )
+        change["sizing_exception"] = {
+            "rationale": "A single end-to-end contract is inseparable.",
+            "validation_strategy": ["Forward-test every capability delta."],
+        }
+        self._refresh_selection(oversized)
+        self.assertTrue(
+            validate_roadmap(oversized, self.index, strict=True)["valid"]
+        )
+        for number in (5, 6):
+            capability_id = "example-behavior-{}".format(number)
+            oversized["capabilities"].append(
+                {
+                    **copy.deepcopy(base_capability),
+                    "id": capability_id,
+                    "title": "Example {}".format(number),
+                    "introduced_by": change["name"],
+                }
+            )
+            impact = copy.deepcopy(change["capability_impacts"][0])
+            impact["capability"] = capability_id
+            impact["expected_base"][
+                "spec_path"
+            ] = "openspec/specs/{}/spec.md".format(capability_id)
+            change["capability_impacts"].append(impact)
+            spec = copy.deepcopy(base_spec)
+            spec["capability"] = capability_id
+            change["artifact_brief"]["specs"].append(spec)
+        report = validate_roadmap(oversized, self.index, strict=False)
+        self.assertIn("oversized-change", {i["code"] for i in report["issues"]})
+
+    def test_unassigned_in_scope_section_is_rejected(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        assignment = next(
+            item
+            for item in invalid["coverage"]["assignments"]
+            if item["classification"] == "required"
+        )
+        assignment["classification"] = "unassigned"
+        report = validate_roadmap(invalid, self.index, strict=False)
+        self.assertIn(
+            "unassigned-in-scope-section",
+            {i["code"] for i in report["issues"]},
+        )
+
+    def test_outline_blindness_and_selection_digest(self) -> None:
+        outline = copy.deepcopy(
+            self.roadmap["selection_evidence"]["outlines"][0]
+        )
+        outline["lens"] = "vertical-slice"
+        report = validate_outline(outline, self.index, strict=True)
+        self.assertIn("blindness-leak", {i["code"] for i in report["issues"]})
+        invalid = copy.deepcopy(self.roadmap)
+        invalid["selection_evidence"]["winner"]["outline_sha256"] = "0" * 64
+        report = validate_roadmap(invalid, self.index, strict=False)
+        self.assertIn(
+            "winner-outline-digest", {i["code"] for i in report["issues"]}
+        )
+
+    def test_unknown_openspec_metadata_dependency_fails(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        invalid["changes"][0]["depends_on"] = [
+            {
+                "change": "unknown-change",
+                "type": "implementation",
+                "gate": "implemented",
+                "rationale": "Invalid test dependency.",
+                "metadata_path": ".openspec.yaml",
+            }
+        ]
+        report = validate_roadmap(invalid, self.index, strict=False)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertIn("unsupported-openspec-metadata", codes)
+        self.assertIn("unknown-change-dependency", codes)
+
+    def test_resolved_markdown_uses_a_safe_outer_fence(self) -> None:
+        lines = _source_markdown(
+            {
+                "path": "docs/source.md",
+                "line_start": 1,
+                "line_end": 3,
+                "heading_path": ["Example"],
+                "section_id": "sec-example",
+                "content_sha256": "0" * 64,
+                "rationale": "Exercise nested source fences.",
+                "excerpt": "Before\n```json\n{}\n```\nAfter",
+            }
+        )
+        self.assertIn("````markdown", lines)
+        self.assertEqual(lines[-2], "````")
+
+
+if __name__ == "__main__":
+    unittest.main()

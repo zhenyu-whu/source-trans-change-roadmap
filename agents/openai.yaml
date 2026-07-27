@@ -1,0 +1,4 @@
+interface:
+  display_name: "Source Docs to Change Roadmap"
+  short_description: "将 source docs 转换为可追溯的 OpenSpec change 路线图"
+  default_prompt: "Use $source-trans-change-roadmap to select among anonymous outlines, then compile authoritative source docs into a validated OpenSpec roadmap and freshness-checked change packets."

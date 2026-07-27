@@ -1,0 +1,28 @@
+{
+  "protocol": "anonymous-outline-v1",
+  "outlines": [
+    "<embed at least three validated anonymous outline objects>"
+  ],
+  "validations": [
+    {
+      "anonymous_id": "A",
+      "outline_sha256": "<canonical JSON digest>",
+      "report": "<exact strict validator report>"
+    }
+  ],
+  "evaluation": "<embed blind-outline-evaluation>",
+  "winner": {
+    "anonymous_id": "A",
+    "outline_sha256": "<selected outline digest>",
+    "expansion_verified": true
+  },
+  "borrow_record": [
+    {
+      "from_candidate": "B",
+      "mechanism": "<local mechanism only>",
+      "evidence": "<why it improves the winner>",
+      "applied_to": "<winner field or change>",
+      "revalidated": true
+    }
+  ]
+}

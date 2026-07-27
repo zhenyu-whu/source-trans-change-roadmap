@@ -1,0 +1,199 @@
+{
+  "schema_version": "1.1",
+  "kind": "openspec-change-roadmap",
+  "roadmap_id": "example-roadmap",
+  "title": "Example roadmap",
+  "lens": "vertical-slice",
+  "openspec": {
+    "version": "1.6.0",
+    "schema": "spec-driven"
+  },
+  "main_specs_baseline": {
+    "mode": "recompute-at-propose",
+    "spec_root": "openspec/specs",
+    "on_mismatch": "stop-and-replan",
+    "required_checks": [
+      "capability-spec-existence",
+      "content-sha256",
+      "requirement-headings"
+    ]
+  },
+  "source_set_digest": "<source-index digest>",
+  "source_authority": [
+    {
+      "doc_id": "<doc-id>",
+      "rank": 1,
+      "scope": "product behavior",
+      "rationale": "This source declares itself authoritative."
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "example-behavior",
+      "title": "Example behavior",
+      "purpose": "Define one observable outcome.",
+      "lifecycle": "new",
+      "introduced_by": "add-example-behavior",
+      "includes": [
+        "The observable outcome"
+      ],
+      "excludes": [
+        "Implementation mechanics"
+      ],
+      "source_refs": []
+    }
+  ],
+  "changes": [
+    {
+      "name": "add-example-behavior",
+      "kind": "behavior-change",
+      "order": 1,
+      "title": "Add example behavior",
+      "intent": "Deliver one independently verifiable behavior.",
+      "stage": "p0",
+      "depends_on": [],
+      "capability_impacts": [
+        {
+          "capability": "example-behavior",
+          "capability_effect": "introduce",
+          "requirement_ops": [
+            {
+              "op": "ADDED",
+              "requirement": "Expose the example"
+            }
+          ],
+          "expected_base": {
+            "state": "absent",
+            "spec_path": "openspec/specs/example-behavior/spec.md",
+            "sha256": null
+          }
+        }
+      ],
+      "scope": {
+        "in": [
+          "The example behavior"
+        ],
+        "out": [
+          "Unrelated behavior"
+        ]
+      },
+      "enablers": [
+        "example-foundation"
+      ],
+      "artifact_brief": {
+        "proposal": {
+          "must_state": [
+            "State one intent and exclusion."
+          ],
+          "source_contract": {
+            "must_read": [],
+            "related_read": [],
+            "negative_and_deferred_read": [],
+            "resolution_notes": [
+              "Resolve product behavior before technical context."
+            ]
+          }
+        },
+        "specs": [
+          {
+            "capability": "example-behavior",
+            "source_contract": {
+              "must_read": [],
+              "related_read": [],
+              "negative_and_deferred_read": [],
+              "resolution_notes": [
+                "Use only evidence assigned to this capability."
+              ]
+            },
+            "requirement_seeds": [
+              {
+                "name": "Expose the example",
+                "behavior": "The system exposes the documented outcome.",
+                "scenario_obligations": [
+                  "Successful use",
+                  "Rejected invalid input"
+                ],
+                "source_refs": []
+              }
+            ]
+          }
+        ],
+        "design": {
+          "decisions": [
+            "Keep implementation detail out of specs."
+          ],
+          "source_contract": {
+            "must_read": [],
+            "related_read": [],
+            "negative_and_deferred_read": [],
+            "resolution_notes": [
+              "Treat architecture as subordinate to product behavior."
+            ]
+          }
+        },
+        "tasks": {
+          "acceptance": [
+            "Test every scenario."
+          ],
+          "source_contract": {
+            "must_read": [],
+            "related_read": [],
+            "negative_and_deferred_read": [],
+            "resolution_notes": [
+              "Trace tasks to requirements or design decisions."
+            ]
+          }
+        }
+      },
+      "verification": [
+        "Strict OpenSpec validation passes."
+      ],
+      "risks": [],
+      "open_questions": []
+    }
+  ],
+  "enablers": [
+    {
+      "id": "example-foundation",
+      "title": "Example foundation",
+      "outcome": "Support the behavior without a no-delta change.",
+      "supports_changes": [
+        "add-example-behavior"
+      ],
+      "source_refs": []
+    }
+  ],
+  "milestones": [],
+  "deferred": [],
+  "phase_guardrails": [
+    {
+      "id": "p0-list-fixture-boundary",
+      "current_stage": "p0",
+      "allowed": [
+        "Bootstrap deterministic list fixtures"
+      ],
+      "deferred_stage": "p1",
+      "deferred": [
+        "Interactive list maintenance"
+      ],
+      "high_risk_permissions": [
+        "List mutation remains behind P1 high-risk permissions"
+      ],
+      "source_refs": []
+    }
+  ],
+  "coverage": {
+    "assignments": [],
+    "notes": [
+      "Classify every indexed section explicitly."
+    ]
+  },
+  "selection_evidence": {
+    "protocol": "anonymous-outline-v1",
+    "outlines": [],
+    "validations": [],
+    "evaluation": {},
+    "winner": {},
+    "borrow_record": []
+  }
+}

@@ -1,0 +1,249 @@
+---
+name: source-trans-change-roadmap
+description: Convert authoritative source documents into a dependency-aware OpenSpec change roadmap using anonymous outline selection, stable capability impacts, typed direct dependencies, exhaustive source assignments, content-addressed evidence, and freshness-checked per-change handoff packets. Use when planning multiple OpenSpec changes from product requirements, architecture documents, design baselines, RFCs, or other source docs, especially when later openspec-propose runs must re-read exact source sections and live main specs.
+---
+
+# Source Docs to OpenSpec Change Roadmap
+
+Build a reviewed roadmap, not OpenSpec change artifacts. Produce compact anonymous outlines first,
+expand only the winner, and compile human views and packets from canonical JSON.
+
+## Contract
+
+- Treat `roadmap.json` and `source-index.json` as canonical.
+- Keep capabilities, changes, milestones, and enablers distinct.
+- Express every capability impact as `introduce`, `evolve`, or `retire`; express requirement
+  operations separately as ADDED/MODIFIED/REMOVED/RENAMED.
+- Record a live main-spec snapshot or require propose-time recomputation.
+- Model only behavior changes under default `spec-driven`; embed no-delta work as enablers.
+- Use typed direct dependencies. Reject cycles and redundant transitive edges.
+- Require a direct `behavior-baseline` edge at `specs-synced` or `archived` before a later change
+  touches a capability.
+- Never invent dependency fields in `.openspec.yaml`.
+- Continue past explicit historical alias warnings.
+- Stop on source or main-spec drift.
+- Generate artifacts only after resolving current source excerpts and live main specs.
+
+## Read before work
+
+Read:
+
+1. [Capability, dependency, sizing, coverage, and phase rules](references/capability-change-rules.md)
+2. [Canonical roadmap and outline schema](references/roadmap-schema.md)
+3. Before evaluation, [blind outline evaluation rubric](references/evaluation-rubric.md)
+
+Use `assets/roadmap-outline.template.json` for candidate outlines,
+`assets/roadmap.template.json` for the winner, and the evaluation/selection templates for evidence
+shape. Scripts are authoritative.
+
+## Inputs
+
+Resolve:
+
+- Source files/directories.
+- Project root for portable paths.
+- Output/run directory outside `openspec/changes/`.
+- Installed OpenSpec version and selected schema.
+- Optional explicit aliases as `declared=resolved`.
+- Live main-spec root, normally `openspec/specs`.
+
+Use the local OpenSpec CLI/schema as the contract. Do not assume online-only features.
+
+## Workflow
+
+### 1. Index the immutable source set
+
+```bash
+python3 scripts/index_sources.py \
+  --root <project-root> \
+  --output <run-dir>/source-index.json \
+  [--alias <declared>=<resolved>] \
+  <source-file-or-directory> [...]
+```
+
+Review authority, supersession, product/technical scope, conflicts, and missing historical paths.
+Record aliases; do not silently rewrite them. Stop only on unresolved authoritative conflicts.
+
+### 2. Assign evidence before decomposition
+
+Read indexed sections and classify every section explicitly as:
+
+- `required`
+- `related`
+- `deferred`
+- `unassigned`
+
+Link required sections to in-scope capabilities. This is a human assignment gate, not keyword
+classification. Preserve full content-addressed references: doc ID, section ID, digest, heading
+identity, read class, use, and rationale.
+
+For the decision-engine source set, make the phase boundary explicit:
+
+- P0 list data is deterministic fixture/bootstrap input.
+- Interactive list maintenance is P1.
+- List mutation, credentials, and high-risk capability switches stay behind P1 permissions.
+
+### 3. Produce at least three anonymous outlines
+
+When the project is a Git repository, create one disposable worktree and branch per lens from the
+same baseline commit. Dispatch the workers concurrently, keep candidate writes inside their own
+worktrees, and give every worker the same read-only source snapshot, `source-index.json`, rules,
+OpenSpec version, and schema. Do not commit, overwrite, or hide unrelated user changes to create
+the worktrees.
+
+Only for a non-Git source set may isolated directories replace worktrees; record that fallback in
+the final report. Use at least:
+
+- vertical-slice
+- capability-first
+- risk-first
+
+Give each worker the same source snapshot, index, rules, and only its lens. Do not expose peer
+outputs or a preferred winner. Require a compact outline containing only:
+
+- Capability atlas and lifecycle.
+- Change DAG with typed direct edges.
+- Capability-effect and requirement-operation summaries.
+- Evidence section IDs.
+- Four-way exhaustive coverage summary.
+
+Before evaluation, anonymize each as A/B/C and remove lens, author, worker, and prompt metadata.
+
+Validate each outline:
+
+```bash
+python3 scripts/validate_roadmap.py \
+  --roadmap <candidate>/outline.json \
+  --index <run-dir>/source-index.json \
+  --strict \
+  --output <candidate>/validation.json
+```
+
+Reject invalid outlines. Persist the anonymous outline and exact validation report immediately;
+do not wait for full packet generation.
+
+### 4. Blind-evaluate outlines
+
+Give a fresh evaluator only source docs, index, anonymous valid outlines, and the rubric. Require:
+
+- Vetoes before scores.
+- All weighted dimensions and risks.
+- Winner, rationale, corrections, confidence.
+- Representative forward-test target.
+
+Select one outline. Do not merge decompositions mechanically. If borrowing a local mechanism,
+record candidate, evidence, application, and revalidation.
+
+### 5. Expand only the winner
+
+Create schema 1.1 `roadmap.json`. Preserve the winner's capabilities, DAG, impacts, and coverage
+partition exactly. Embed complete `selection_evidence`:
+
+- Anonymous outlines.
+- Exact deterministic validations and outline digests.
+- Blind evaluation.
+- Winner digest and `expansion_verified`.
+- Borrow record, including an empty list when nothing was borrowed.
+
+For each capability impact:
+
+- Separate `capability_effect` from `requirement_ops`.
+- Record `expected_base` state/path/digest.
+- Use snapshot mode or `recompute-at-propose` with existence, SHA-256, and requirement-heading
+  checks.
+
+For each dependency:
+
+- Choose one allowed type and gate.
+- Keep only direct edges.
+- Preserve the last-touch behavior-baseline hard gate.
+
+For each change:
+
+- One intent and verifiable finish.
+- One to three capabilities normally.
+- For four/five, provide `sizing_exception.rationale` and `validation_strategy`.
+- Reject more than five.
+
+### 6. Build artifact source contracts
+
+For proposal, each capability specs brief, design, and tasks, provide:
+
+1. Must Read
+2. Related Read
+3. Negative and Deferred Read
+4. Resolution Notes
+
+Every requirement seed must additionally cite direct Must Read sections. A capability bucket is
+not sufficient. Keep behavioral evidence in specs and technical constraints in design/tasks.
+
+Validate the full winner:
+
+```bash
+python3 scripts/validate_roadmap.py \
+  --roadmap <winner>/roadmap.json \
+  --index <run-dir>/source-index.json \
+  --strict \
+  --output <winner>/validation.json
+```
+
+### 7. Render the winner
+
+```bash
+python3 scripts/render_outputs.py \
+  --roadmap <winner>/roadmap.json \
+  --index <run-dir>/source-index.json \
+  --output <final-output>
+```
+
+Generated outputs include:
+
+- `roadmap.md`
+- `coverage.md`
+- `packets/<order>-<change>.md`
+- `selection/outlines/*.json`
+- `selection/validation/*.json`
+- `selection/evaluation.json`
+- `selection/winner.json`
+- `render-manifest.json`
+
+### 8. Resolve immediately before propose
+
+```bash
+python3 scripts/resolve_packet.py \
+  --root <project-root> \
+  --roadmap <final-output>/roadmap.json \
+  --index <final-output>/source-index.json \
+  --change <change-name> \
+  --format markdown
+```
+
+Stop on any non-zero exit. Re-index/replan rather than searching for similar prose.
+
+Read resolved material in proposal → specs → design → tasks order, including all four read classes
+and each seed's direct evidence. Use the exact change/capability/requirement-operation mapping.
+Then invoke `openspec-propose`.
+
+After generation:
+
+```bash
+openspec validate <change-name> --strict --json
+```
+
+Compare artifacts with packet obligations and confirm no out-of-scope or deferred behavior leaked.
+
+## Completion gates
+
+Do not finish until:
+
+- At least three anonymous outlines and their strict reports are preserved.
+- A non-vetoed winner and complete evaluation/borrow evidence are saved.
+- Winner expansion matches the selected outline projection.
+- Full strict validation has no errors or warnings.
+- Every indexed section has one explicit coverage assignment.
+- Every seed has direct evidence.
+- Main-spec/source resolvers pass against current files.
+- Representative root, dependent, broad/high-risk changes are forward-tested when applicable.
+
+Report selected outline, rejected alternatives, vetoes, borrow record, warnings, source digest,
+OpenSpec version, output paths, and next ready change.
