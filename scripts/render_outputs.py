@@ -2,6 +2,7 @@
 """Render human-readable roadmap views and per-change packets from canonical JSON."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -12,7 +13,15 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from validate_roadmap import load_json, validate_roadmap, write_json
+from validate_roadmap import (
+    _canonical_digest,
+    load_json,
+    operation_target,
+    requirement_operation_digest,
+    requirement_seed_digest,
+    validate_roadmap,
+    write_json,
+)
 
 
 def _hash_json(value: Any) -> str:
@@ -92,6 +101,49 @@ def _source_contract_lines(
     return lines
 
 
+def _dependency_path(
+    roadmap: Dict[str, Any], start: str, target: str
+) -> List[str]:
+    graph = {
+        change["name"]: [
+            dependency["change"]
+            for dependency in change.get("depends_on", [])
+            if isinstance(dependency, dict)
+        ]
+        for change in roadmap.get("changes", [])
+        if isinstance(change, dict)
+    }
+    pending: List[Tuple[str, List[str]]] = [(start, [start])]
+    seen: Set[str] = set()
+    while pending:
+        current, path = pending.pop(0)
+        if current == target:
+            return path
+        if current in seen:
+            continue
+        seen.add(current)
+        for dependency in graph.get(current, []):
+            pending.append((dependency, path + [dependency]))
+    return []
+
+
+def _applicable_stage_gates(
+    roadmap: Dict[str, Any], change: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    positions = {
+        stage: index
+        for index, stage in enumerate(roadmap.get("stage_order", []))
+    }
+    current_position = positions.get(change.get("stage"), -1)
+    return [
+        gate
+        for gate in roadmap.get("stage_gates", [])
+        if isinstance(gate, dict)
+        and positions.get(gate.get("to_stage"), 10 ** 9)
+        <= current_position
+    ]
+
+
 def _change_packet(
     roadmap: Dict[str, Any],
     change: Dict[str, Any],
@@ -154,6 +206,57 @@ def _change_packet(
     else:
         lines.append("- None; this is a root change.")
 
+    lines.extend(["", "## Stage gate inheritance", ""])
+    applicable_gates = _applicable_stage_gates(roadmap, change)
+    if applicable_gates:
+        for gate in applicable_gates:
+            path_to_anchor = _dependency_path(
+                roadmap, change["name"], gate["after_change"]
+            )
+            direct = len(path_to_anchor) == 2 and any(
+                isinstance(dependency, dict)
+                and dependency.get("change") == gate["after_change"]
+                and dependency.get("type") == "phase-gate"
+                for dependency in change.get("depends_on", [])
+            )
+            lines.extend(
+                [
+                    "### `{}` — {} gate".format(
+                        gate["id"], "direct" if direct else "inherited"
+                    ),
+                    "",
+                    "- Milestone: `{}` (`{}` → `{}`)".format(
+                        gate["milestone"],
+                        gate["from_stage"],
+                        gate["to_stage"],
+                    ),
+                    "- Anchor: `{}` at `outcome-verified`".format(
+                        gate["after_change"]
+                    ),
+                    "- Dependency path: {}".format(
+                        " → ".join(
+                            "`{}`".format(item) for item in path_to_anchor
+                        )
+                    ),
+                    "- Required changes: {}".format(
+                        "; ".join(
+                            "{}@{}".format(
+                                requirement["change"],
+                                requirement["gate"],
+                            )
+                            for requirement in gate["requirements"]
+                        )
+                    ),
+                    "- Evidence kinds per attestation: {}".format(
+                        ", ".join(gate["required_evidence"])
+                    ),
+                    "- Rationale: {}".format(gate["rationale"]),
+                    "",
+                ]
+            )
+    else:
+        lines.append("- No stage gate applies to this change.")
+
     lines.extend(["", "## Capability impact contract", ""])
     for impact in change["capability_impacts"]:
         cap_id = impact["capability"]
@@ -186,6 +289,58 @@ def _change_packet(
                 "",
             ]
         )
+        summaries = {
+            summary.get("summary_sha256"): summary
+            for summary in impact.get("requirement_summaries", [])
+            if isinstance(summary, dict)
+        }
+        seeds = {
+            seed.get("name"): seed
+            for spec in change["artifact_brief"]["specs"]
+            if spec.get("capability") == cap_id
+            for seed in spec.get("requirement_seeds", [])
+            if isinstance(seed, dict)
+        }
+        refinements = {
+            refinement.get("operation_sha256"): refinement
+            for refinement in impact.get("requirement_refinements", [])
+            if isinstance(refinement, dict)
+        }
+        lines.extend(["#### Winner refinement chain", ""])
+        for operation in impact["requirement_ops"]:
+            operation_digest = requirement_operation_digest(
+                change["name"], cap_id, operation
+            )
+            refinement = refinements.get(operation_digest, {})
+            target = operation_target(operation)
+            seed = seeds.get(target)
+            summary = summaries.get(refinement.get("summary_sha256"), {})
+            seed_digest = (
+                requirement_seed_digest(change["name"], cap_id, seed)
+                if isinstance(seed, dict)
+                else None
+            )
+            lines.extend(
+                [
+                    "- `{}` → `{}` → `{}`".format(
+                        refinement.get("summary_sha256", "missing-source"),
+                        operation_digest,
+                        seed_digest or "no-seed",
+                    ),
+                    "  - `{}` / `{}`: {}".format(
+                        refinement.get("kind", "unknown"),
+                        operation["op"],
+                        summary.get(
+                            "summary",
+                            "preserved legacy operation slot",
+                        ),
+                    ),
+                    "  - Why: {}".format(
+                        refinement.get("rationale", "")
+                    ),
+                ]
+            )
+        lines.append("")
     if change.get("sizing_exception"):
         lines.extend(
             [
@@ -297,10 +452,20 @@ def _change_packet(
             "  --roadmap <output-dir>/roadmap.json \\",
             "  --index <output-dir>/source-index.json \\",
             "  --change {} \\".format(change["name"]),
+        ]
+    )
+    for gate in applicable_gates:
+        lines.append(
+            "  --gate-state <gate-state-dir>/{}.json \\".format(
+                gate["id"]
+            )
+        )
+    lines.extend(
+        [
             "  --format markdown",
             "```",
             "",
-            "Any non-zero exit is a freshness failure. Stop and regenerate the source index and roadmap.",
+            "Any non-zero exit is a freshness, live-spec, or phase-gate failure. Stop before propose.",
             "After artifacts are generated, run:",
             "",
             "```bash",
@@ -328,6 +493,11 @@ def _roadmap_markdown(
             roadmap["openspec"]["version"], roadmap["openspec"]["schema"]
         ),
         "- Source set: `{}`".format(roadmap["source_set_digest"]),
+        "- Skill: `{}` commit `{}` tree `{}`".format(
+            roadmap["skill_provenance"]["name"],
+            roadmap["skill_provenance"]["nested_repo_commit"],
+            roadmap["skill_provenance"]["skill_tree_sha256"],
+        ),
         "",
         "## Source authority",
         "",
@@ -354,6 +524,73 @@ def _roadmap_markdown(
                 "",
             ]
         )
+
+    lines.extend(["## Stage gates", ""])
+    if roadmap.get("stage_gates"):
+        for gate in roadmap["stage_gates"]:
+            target_changes = [
+                change
+                for change in roadmap["changes"]
+                if change["stage"] == gate["to_stage"]
+            ]
+            direct_roots: List[str] = []
+            inherited: List[str] = []
+            for target_change in target_changes:
+                path = _dependency_path(
+                    roadmap,
+                    target_change["name"],
+                    gate["after_change"],
+                )
+                if len(path) == 2 and any(
+                    dependency.get("change") == gate["after_change"]
+                    and dependency.get("type") == "phase-gate"
+                    for dependency in target_change.get("depends_on", [])
+                    if isinstance(dependency, dict)
+                ):
+                    direct_roots.append(target_change["name"])
+                else:
+                    inherited.append(
+                        "{} ({})".format(
+                            target_change["name"],
+                            " → ".join(path),
+                        )
+                    )
+            lines.extend(
+                [
+                    "### `{}` — `{}` → `{}`".format(
+                        gate["id"],
+                        gate["from_stage"],
+                        gate["to_stage"],
+                    ),
+                    "",
+                    "- Milestone: `{}`".format(gate["milestone"]),
+                    "- Anchor: `{}` / `outcome-verified`".format(
+                        gate["after_change"]
+                    ),
+                    "- Direct target-stage roots: {}".format(
+                        ", ".join(direct_roots) or "none"
+                    ),
+                    "- Inherited target-stage paths: {}".format(
+                        "; ".join(inherited) or "none"
+                    ),
+                    "- Complete milestone requirements: {}".format(
+                        "; ".join(
+                            "{}@{}".format(
+                                requirement["change"],
+                                requirement["gate"],
+                            )
+                            for requirement in gate["requirements"]
+                        )
+                    ),
+                    "- Required evidence: {}".format(
+                        ", ".join(gate["required_evidence"])
+                    ),
+                    "- Rationale: {}".format(gate["rationale"]),
+                    "",
+                ]
+            )
+    else:
+        lines.extend(["- None", ""])
 
     lines.extend(["## Change sequence", ""])
     for change in sorted(roadmap["changes"], key=lambda value: value["order"]):
@@ -699,11 +936,25 @@ def render(
     selection = roadmap["selection_evidence"]
     selection_dir = output / "selection"
     selection_records: List[Dict[str, Any]] = []
+    preserved_legacy = {
+        record["anonymous_id"]: record
+        for record in selection.get("preserved_legacy_outlines", [])
+        if isinstance(record, dict)
+    }
     for outline in selection["outlines"]:
         relative = Path("selection") / "outlines" / (
             outline["anonymous_id"] + ".json"
         )
-        write_json(output / relative, outline)
+        legacy_record = preserved_legacy.get(outline["anonymous_id"])
+        if legacy_record is not None:
+            (output / relative).parent.mkdir(
+                parents=True, exist_ok=True
+            )
+            (output / relative).write_bytes(
+                base64.b64decode(legacy_record["bytes_base64"])
+            )
+        else:
+            write_json(output / relative, outline)
         selection_records.append(
             {
                 "kind": "outline",
@@ -729,6 +980,62 @@ def render(
                 ).hexdigest(),
             }
         )
+    for forward_test in selection["forward_tests"]:
+        base = (
+            Path("selection")
+            / "forward-tests"
+            / forward_test["phase"]
+            / forward_test["anonymous_id"]
+            / forward_test["role"]
+        )
+        evidence_relative = base / "evidence.json"
+        write_json(output / evidence_relative, forward_test)
+        selection_records.append(
+            {
+                "kind": "forward-test-evidence",
+                "phase": forward_test["phase"],
+                "anonymous_id": forward_test["anonymous_id"],
+                "role": forward_test["role"],
+                "path": evidence_relative.as_posix(),
+                "sha256": _sha256_file(output / evidence_relative),
+            }
+        )
+        validation_relative = base / "validation.json"
+        validation_path = output / validation_relative
+        validation_path.write_text(
+            forward_test["validation"]["raw_report_json"],
+            encoding="utf-8",
+        )
+        selection_records.append(
+            {
+                "kind": "forward-test-validation",
+                "phase": forward_test["phase"],
+                "anonymous_id": forward_test["anonymous_id"],
+                "role": forward_test["role"],
+                "path": validation_relative.as_posix(),
+                "sha256": _sha256_file(validation_path),
+            }
+        )
+        for artifact in forward_test["artifacts"]:
+            artifact_relative = (
+                base / "artifacts" / Path(artifact["path"])
+            )
+            artifact_path = output / artifact_relative
+            artifact_path.parent.mkdir(parents=True, exist_ok=True)
+            artifact_path.write_text(
+                artifact["content"], encoding="utf-8"
+            )
+            selection_records.append(
+                {
+                    "kind": "forward-test-artifact",
+                    "phase": forward_test["phase"],
+                    "anonymous_id": forward_test["anonymous_id"],
+                    "role": forward_test["role"],
+                    "artifact_kind": artifact["kind"],
+                    "path": artifact_relative.as_posix(),
+                    "sha256": _sha256_file(artifact_path),
+                }
+            )
     evaluation_path = selection_dir / "evaluation.json"
     write_json(evaluation_path, selection["evaluation"])
     selection_records.append(
@@ -744,6 +1051,12 @@ def render(
         {
             "protocol": selection["protocol"],
             "winner": selection["winner"],
+            "outline_compatibility": selection[
+                "outline_compatibility"
+            ],
+            "forward_test_evaluation": selection.get(
+                "forward_test_evaluation"
+            ),
             "borrow_record": selection["borrow_record"],
         },
     )
@@ -771,10 +1084,19 @@ def render(
         output, previous_manifest, generated_paths
     )
     manifest = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "kind": "roadmap-render-manifest",
         "roadmap_id": roadmap["roadmap_id"],
+        "roadmap_sha256": _canonical_digest(roadmap),
         "source_set_digest": roadmap["source_set_digest"],
+        "skill_provenance": roadmap["skill_provenance"],
+        "stage_gates": [
+            {
+                "id": gate["id"],
+                "sha256": _canonical_digest(gate),
+            }
+            for gate in roadmap.get("stage_gates", [])
+        ],
         "packets": packet_records,
         "selection": selection_records,
         "generated_files": generated_records,

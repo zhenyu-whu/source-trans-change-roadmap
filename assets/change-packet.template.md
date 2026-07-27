@@ -14,6 +14,13 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
 
 - `<prior-change>` — `<type>` / `<gate>` — <direct-edge rationale>
 
+## Stage gate inheritance
+
+- Gate: `<stage-gate-id>` — `<direct|inherited>`
+- Milestone: `<from-stage milestone>` with every required change/gate
+- Anchor/path: `<this change> → ... → <after-change>`
+- Resolver receipt: `--gate-state <stage-gate-id>.json`
+
 ## Capability impacts
 
 ### `<capability>`
@@ -24,10 +31,15 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
 - Rename migration: `<required migration constraint for RENAMED>`
 - Identity gate: no base/target identity is claimed by two operations; rename from/to differ
 - Expected base: `<present|absent>` at `<spec-path>`
+- Refinement: `<native-summary|legacy-slot digest> → <operation digest> → <seed digest|null>`
+- Refinement kind/rationale: `<exact|split|source-correction>` / `<why>`
 
 ## Sizing exception
 
 <Required for four or five affected capabilities; forbidden as an excuse for unrelated intents.>
+
+For more than ten atomic seeds, show the exact-count `atomic_fanout_exception` and revised root
+forward-test obligation.
 
 ## Artifact source packet
 
@@ -62,5 +74,6 @@ For every requirement seed, include separate direct Must Read references.
 ## Freshness resolver
 
 Run `resolve_packet.py`. It replays the original source discovery and rejects membership drift.
-A non-zero exit requires re-indexing/replanning; do not search for similar prose or silently
-accept a changed main spec.
+For a later-stage change it also recomputes every predecessor milestone attestation and current
+evidence-file digest. A non-zero exit requires re-indexing/replanning or refreshed gate receipts;
+do not search for similar prose, accept a changed main spec, or bypass an incomplete phase gate.

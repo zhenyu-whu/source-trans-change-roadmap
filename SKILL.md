@@ -19,6 +19,12 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - Use typed direct dependencies. Reject cycles and redundant transitive edges.
 - Require a direct `behavior-baseline` edge at `specs-synced` or `archived` before a later change
   touches a capability.
+- Model delivery-stage transitions with `phase-gate` / `outcome-verified` edges. A later stage is
+  blocked until current evidence attests every change in the preceding milestone.
+- Preserve content-addressed outline-summary → atomic operation → seed refinement links. Never
+  compress several selected obligations into one broad requirement.
+- Record the skill name, full nested-repository commit, schema version, and deterministic runtime
+  tree digest in every canonical roadmap and render manifest.
 - Never invent dependency fields in `.openspec.yaml`.
 - Continue past explicit historical alias warnings.
 - Stop on source or main-spec drift.
@@ -26,6 +32,8 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - Count only fully validated references as coverage provenance; a section cannot cross read classes.
 - Require ordered stages and a structured fixture/permission boundary for decision-engine plans.
 - Generate artifacts only after resolving current source excerpts and live main specs.
+- Preserve historical A/B forward-test artifacts and raw CLI JSON separately from revised-winner
+  expansion tests. Independent quality FAIL is evidence, not a result to rewrite as PASS.
 
 ## Read before work
 
@@ -115,7 +123,8 @@ outputs or a preferred winner. Require a compact outline containing only:
 
 - Capability atlas and lifecycle.
 - Change DAG with typed direct edges.
-- Capability-effect and requirement-operation summaries.
+- Ordered stages, stage gates, and root/middle/high-risk test representatives.
+- Capability-effect and content-addressed requirement summaries.
 - Evidence section IDs.
 - Four-way exhaustive coverage summary.
 
@@ -141,28 +150,43 @@ Give a fresh evaluator only source docs, index, anonymous valid outlines, and th
 - Vetoes before scores.
 - All weighted dimensions and risks.
 - Winner, rationale, corrections, confidence.
-- Representative forward-test target.
+- Root, middle, and high-risk historical forward-test targets.
 
-Select one outline. Do not merge decompositions mechanically. If borrowing a local mechanism,
-record candidate, evidence, application, and revalidation.
+Materialize each required historical test as replayable OpenSpec files: workspace config, change
+config, proposal, design, tasks, and one file per delta spec. Preserve exact artifact bytes and raw
+`openspec validate <change> --strict --json` output. When the top-two score gap is below five,
+require all three roles for both candidates. Independently record strict status and quality status;
+a historical quality failure, including one on the eventual winner, remains `FAIL` with rationale.
+
+Lock one outline after the independent comparison. Do not merge decompositions mechanically. If
+borrowing a local mechanism, record candidate, evidence, application, and revalidation.
 
 ### 5. Expand only the winner
 
-Create schema 1.1 `roadmap.json`. Preserve the winner's capabilities, DAG, impacts, and coverage
+Create schema 1.2 `roadmap.json`. Preserve the winner's capabilities, DAG, impacts, and coverage
 partition exactly. Embed complete `selection_evidence`:
 
 - Anonymous outlines.
 - Exact deterministic validations and outline digests.
 - Blind evaluation.
+- Exact original UTF-8 bytes for every preserved legacy v1 outline.
+- Closed, content-addressed dependency deltas for any QA-approved legacy DAG correction.
+- Historical forward tests and their independent selection lock.
 - Winner digest and `expansion_verified`.
 - Borrow record, including an empty list when nothing was borrowed.
 
 The selected candidate and winner must both identify one evaluated, preserved outline. Recompute
 the lowercase SHA-256 and full roadmap projection unconditionally; a new ID cannot bypass either.
+For a preserved v1 winner, retain its exact bytes and map each legacy operation slot using the
+outline digest, change, capability, operation index, and operation type.
 
 Declare `planning_profile` and a unique `stage_order`. Every change, milestone, and guardrail stage
 must be known; a deferred stage must be strictly later. For `decision-engine`, encode the P0/P1
 fixture and permission boundary in structured fields defined by the schema reference.
+
+For every populated stage after the first, declare one `stage_gate`. Its `requirements` must equal
+all changes in the preceding stage milestone. Only target-stage roots receive direct
+`phase-gate/outcome-verified` edges; other changes inherit the gate through the DAG.
 
 For each capability impact:
 
@@ -174,6 +198,9 @@ For each capability impact:
   migration constraint. REMOVED has no seed; retire impacts contain only REMOVED and no seeds.
 - Reject any cross-operation requirement identity collision: consumed bases and produced targets
   are exclusive, rename sources/targets are unique, and a rename cannot keep the same name.
+- Preserve compact `requirement_summaries` from native outlines, then map every full operation
+  exactly once with `requirement_refinements`. An `exact` source has one operation; `split` has at
+  least two; `source-correction` requires direct Must Read evidence and a QA disposition.
 
 For each dependency:
 
@@ -187,6 +214,8 @@ For each change:
 - One to three capabilities normally.
 - For four/five, provide `sizing_exception.rationale` and `validation_strategy`.
 - Reject more than five.
+- More than ten atomic seeds requires `atomic_fanout_exception` with the exact count and a revised
+  root forward-test obligation; do not split a coherent legacy change merely to silence guidance.
 
 ### 6. Build artifact source contracts
 
@@ -210,6 +239,11 @@ python3 scripts/validate_roadmap.py \
   --output <winner>/validation.json
 ```
 
+Then repeat root, middle, and high-risk tests against the revised full roadmap. Each revised entry
+binds the final change, packet, roadmap expansion, and atomic operation digests. The selected
+winner must independently quality-PASS all three revised roles; historical winner gaps may remain
+FAIL when the revised evidence proves they were corrected.
+
 ### 7. Render the winner
 
 ```bash
@@ -227,6 +261,7 @@ Generated outputs include:
 - `selection/outlines/*.json`
 - `selection/validation/*.json`
 - `selection/evaluation.json`
+- `selection/forward-tests/<phase>/<candidate>/<role>/`
 - `selection/winner.json`
 - `render-manifest.json`
 
@@ -243,12 +278,15 @@ python3 scripts/resolve_packet.py \
   --roadmap <final-output>/roadmap.json \
   --index <final-output>/source-index.json \
   --change <change-name> \
+  [--gate-state <gate-state-dir>/<stage-gate>.json] \
   --format markdown
 ```
 
 Stop on any non-zero exit. The resolver replays original discovery and rejects added/deleted
-Markdown members before resolving excerpts. Re-index/replan rather than searching for similar
-prose.
+Markdown members before resolving excerpts. For a stage-gated change, it also recomputes the
+complete predecessor milestone from one attestation per required change and hashes every current
+evidence file. Missing, stale, incomplete, or drifted gate state blocks propose. Re-index/replan
+rather than searching for similar prose.
 
 Read resolved material in proposal → specs → design → tasks order, including all three read classes,
 resolution notes, and each seed's direct evidence. Use the exact
@@ -270,13 +308,20 @@ Do not finish until:
 - At least three anonymous outlines and their strict reports are preserved.
 - A non-vetoed winner and complete evaluation/borrow evidence are saved.
 - Winner expansion matches the selected outline projection.
+- Native summaries or preserved legacy slots map bijectively to full operations and seeds.
+- Skill commit/tree provenance matches the executing checkout.
+- Every later populated stage has one complete milestone gate and every target root has its direct
+  phase edge.
 - Full strict validation has no errors or warnings.
 - Every indexed section has one explicit coverage assignment.
 - Every assignment exactly matches the validated provenance registry.
 - Every seed has direct evidence.
 - Every non-removal operation and seed has a one-to-one name match.
 - Main-spec/source resolvers pass against current files.
-- Representative root, dependent, broad/high-risk changes are forward-tested when applicable.
+- Required historical roles and revised-winner root/middle/high-risk roles are preserved as
+  replayable files with raw strict JSON and independent verdicts.
+- `expansion_verified` is true only after projection, compatibility, refinement, historical
+  comparison, and revised-expansion checks all close.
 
 Report selected outline, rejected alternatives, vetoes, borrow record, warnings, source digest,
 OpenSpec version, output paths, and next ready change.

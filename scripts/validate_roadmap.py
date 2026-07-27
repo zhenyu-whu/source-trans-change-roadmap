@@ -2,10 +2,12 @@
 """Validate a canonical source-to-OpenSpec change roadmap."""
 
 import argparse
+import base64
 import copy
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -13,7 +15,17 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-ALLOWED_GATES = {"artifacts-complete", "implemented", "specs-synced", "archived"}
+ROADMAP_SCHEMA_VERSION = "1.2"
+OUTLINE_SCHEMA_VERSION = "1.2"
+LEGACY_OUTLINE_SCHEMA_VERSION = "1.0"
+SKILL_NAME = "source-trans-change-roadmap"
+ALLOWED_GATES = {
+    "artifacts-complete",
+    "implemented",
+    "specs-synced",
+    "archived",
+    "outcome-verified",
+}
 ALLOWED_DEPENDENCY_TYPES = {
     "behavior-baseline",
     "implementation",
@@ -21,9 +33,34 @@ ALLOWED_DEPENDENCY_TYPES = {
     "data-migration",
     "decision",
     "test-fixture",
+    "phase-gate",
 }
 ALLOWED_CAPABILITY_EFFECTS = {"introduce", "evolve", "retire"}
 ALLOWED_REQUIREMENT_OPS = {"ADDED", "MODIFIED", "REMOVED", "RENAMED"}
+FORWARD_TEST_ROLES = {"root", "middle", "high-risk"}
+FORWARD_TEST_ARTIFACT_KINDS = {
+    "proposal",
+    "design",
+    "tasks",
+    "change-config",
+    "workspace-config",
+    "delta-spec",
+    "main-spec",
+}
+FORWARD_TEST_SINGLETON_ARTIFACT_KINDS = {
+    "proposal",
+    "design",
+    "tasks",
+    "change-config",
+    "workspace-config",
+}
+LEGACY_OUTLINE_EXTENSIONS = {
+    "forward-test-evidence",
+    "qa-approved-dependency-corrections",
+    "requirement-refinements",
+    "skill-provenance",
+    "stage-gates",
+}
 READ_CLASSES = {
     "must-read",
     "related-read",
@@ -372,6 +409,519 @@ def _canonical_digest(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _content_sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def compute_skill_tree_sha256(skill_root: Optional[Path] = None) -> str:
+    """Hash the deterministic runtime skill tree, excluding VCS/cache state."""
+    root = (
+        skill_root.resolve()
+        if skill_root is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    files: List[Path] = []
+    skill_file = root / "SKILL.md"
+    if skill_file.is_file():
+        files.append(skill_file)
+    for directory_name in (
+        "agents",
+        "assets",
+        "references",
+        "scripts",
+    ):
+        directory = root / directory_name
+        if not directory.is_dir():
+            continue
+        files.extend(
+            path
+            for path in directory.rglob("*")
+            if path.is_file()
+            and "__pycache__" not in path.parts
+            and path.suffix not in {".pyc", ".pyo"}
+        )
+    digest = hashlib.sha256()
+    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def current_skill_nested_commit(
+    skill_root: Optional[Path] = None,
+) -> Optional[str]:
+    root = (
+        skill_root.resolve()
+        if skill_root is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    commit = result.stdout.strip()
+    return commit if re.fullmatch(r"[0-9a-f]{40}", commit) else None
+
+
+def requirement_summary_digest(
+    change_name: str, capability_id: str, summary: Dict[str, Any]
+) -> str:
+    return _canonical_digest(
+        {
+            "change": change_name,
+            "capability": capability_id,
+            "op": summary.get("op"),
+            "summary": summary.get("summary"),
+        }
+    )
+
+
+def legacy_outline_slot_digest(
+    outline_sha256: str,
+    change_name: str,
+    capability_id: str,
+    op_index: int,
+    op_name: str,
+) -> str:
+    return _canonical_digest(
+        {
+            "outline_sha256": outline_sha256,
+            "change": change_name,
+            "capability": capability_id,
+            "op_index": op_index,
+            "op": op_name,
+        }
+    )
+
+
+def requirement_operation_digest(
+    change_name: str, capability_id: str, operation: Dict[str, Any]
+) -> str:
+    return _canonical_digest(
+        {
+            "change": change_name,
+            "capability": capability_id,
+            "operation": operation,
+        }
+    )
+
+
+def requirement_seed_digest(
+    change_name: str, capability_id: str, seed: Dict[str, Any]
+) -> str:
+    return _canonical_digest(
+        {
+            "change": change_name,
+            "capability": capability_id,
+            "seed": seed,
+        }
+    )
+
+
+def validate_stage_gates(
+    stage_order: List[str],
+    stage_gates: Any,
+    changes: Dict[str, Dict[str, Any]],
+    graph: Dict[str, List[str]],
+    contracts: Dict[str, Dict[str, Tuple[str, str]]],
+    reporter: Reporter,
+    path: str = "stage_gates",
+) -> Set[Tuple[str, str]]:
+    """Validate explicit cross-stage outcome gates and their direct edges."""
+    stage_positions = {
+        stage: index for index, stage in enumerate(stage_order)
+    }
+    entries = _as_list(stage_gates, reporter, path)
+    gates_by_id: Dict[str, Dict[str, Any]] = {}
+    gates_by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for index, entry in enumerate(entries):
+        entry_path = "{}[{}]".format(path, index)
+        if not isinstance(entry, dict):
+            reporter.error("type", entry_path, "must be an object")
+            continue
+        _reject_unknown(
+            entry,
+            {
+                "id",
+                "from_stage",
+                "to_stage",
+                "after_change",
+                "milestone",
+                "requirements",
+                "dependency_type",
+                "gate",
+                "rationale",
+                "required_evidence",
+            },
+            reporter,
+            entry_path,
+        )
+        gate_id = _require_text(entry, "id", reporter, entry_path)
+        _require_kebab(gate_id, reporter, "{}.id".format(entry_path))
+        from_stage = _require_text(
+            entry, "from_stage", reporter, entry_path
+        )
+        to_stage = _require_text(entry, "to_stage", reporter, entry_path)
+        after_change = _require_text(
+            entry, "after_change", reporter, entry_path
+        )
+        milestone = _require_text(
+            entry, "milestone", reporter, entry_path
+        )
+        _require_kebab(
+            milestone, reporter, "{}.milestone".format(entry_path)
+        )
+        requirements = _as_list(
+            entry.get("requirements"),
+            reporter,
+            "{}.requirements".format(entry_path),
+        )
+        requirement_changes: Set[str] = set()
+        for requirement_index, requirement in enumerate(requirements):
+            requirement_path = "{}.requirements[{}]".format(
+                entry_path, requirement_index
+            )
+            if not isinstance(requirement, dict):
+                reporter.error(
+                    "type", requirement_path, "must be an object"
+                )
+                continue
+            _reject_unknown(
+                requirement,
+                {"change", "gate"},
+                reporter,
+                requirement_path,
+            )
+            required_change = _require_text(
+                requirement, "change", reporter, requirement_path
+            )
+            required_gate = _require_text(
+                requirement, "gate", reporter, requirement_path
+            )
+            if required_change in requirement_changes:
+                reporter.error(
+                    "duplicate-stage-gate-requirement",
+                    "{}.change".format(requirement_path),
+                    required_change,
+                )
+            requirement_changes.add(required_change)
+            if required_gate not in ALLOWED_GATES - {"outcome-verified"}:
+                reporter.error(
+                    "stage-gate-requirement-gate",
+                    "{}.gate".format(requirement_path),
+                    "must be a concrete change completion gate",
+                )
+            required_change_payload = changes.get(required_change)
+            if required_change_payload is None:
+                reporter.error(
+                    "unknown-stage-gate-requirement",
+                    "{}.change".format(requirement_path),
+                    required_change,
+                )
+            elif required_change_payload.get("stage") != from_stage:
+                reporter.error(
+                    "stage-gate-requirement-stage",
+                    "{}.change".format(requirement_path),
+                    "required change must belong to from_stage",
+                )
+        if not requirements:
+            reporter.error(
+                "missing-stage-gate-requirements",
+                "{}.requirements".format(entry_path),
+                "must enumerate every change in from_stage",
+            )
+        dependency_type = _require_text(
+            entry, "dependency_type", reporter, entry_path
+        )
+        gate = _require_text(entry, "gate", reporter, entry_path)
+        _require_text(entry, "rationale", reporter, entry_path)
+        required_evidence = _as_list(
+            entry.get("required_evidence"),
+            reporter,
+            "{}.required_evidence".format(entry_path),
+        )
+        if (
+            not required_evidence
+            or not all(
+                isinstance(item, str) and KEBAB_RE.fullmatch(item)
+                for item in required_evidence
+            )
+            or len(required_evidence) != len(set(required_evidence))
+        ):
+            reporter.error(
+                "stage-gate-required-evidence",
+                "{}.required_evidence".format(entry_path),
+                "must contain unique kebab-case evidence kinds",
+            )
+        if gate_id in gates_by_id:
+            reporter.error(
+                "duplicate-stage-gate", "{}.id".format(entry_path), gate_id
+            )
+        gates_by_id[gate_id] = entry
+        gates_by_target.setdefault(to_stage, []).append(entry)
+        if from_stage not in stage_positions:
+            reporter.error(
+                "unknown-stage",
+                "{}.from_stage".format(entry_path),
+                "must appear in stage_order",
+            )
+        if to_stage not in stage_positions:
+            reporter.error(
+                "unknown-stage",
+                "{}.to_stage".format(entry_path),
+                "must appear in stage_order",
+            )
+        if (
+            from_stage in stage_positions
+            and to_stage in stage_positions
+            and stage_positions[from_stage] >= stage_positions[to_stage]
+        ):
+            reporter.error(
+                "invalid-stage-gate-order",
+                entry_path,
+                "from_stage must occur before to_stage",
+            )
+        after = changes.get(after_change)
+        if after is None:
+            reporter.error(
+                "unknown-stage-gate-change",
+                "{}.after_change".format(entry_path),
+                after_change,
+            )
+        elif after.get("stage") != from_stage:
+            reporter.error(
+                "stage-gate-change-stage",
+                "{}.after_change".format(entry_path),
+                "after_change must belong to from_stage",
+            )
+        if dependency_type != "phase-gate":
+            reporter.error(
+                "stage-gate-dependency-type",
+                "{}.dependency_type".format(entry_path),
+                "must be phase-gate",
+            )
+        if gate != "outcome-verified":
+            reporter.error(
+                "stage-gate-outcome",
+                "{}.gate".format(entry_path),
+                "must be outcome-verified",
+            )
+        if after_change and after_change not in requirement_changes:
+            reporter.error(
+                "stage-gate-anchor-not-required",
+                "{}.after_change".format(entry_path),
+                "after_change must also appear in requirements",
+            )
+
+    changes_by_stage: Dict[str, Set[str]] = {
+        stage: {
+            name
+            for name, change in changes.items()
+            if change.get("stage") == stage
+        }
+        for stage in stage_order
+    }
+    populated = [
+        stage for stage in stage_order if changes_by_stage.get(stage)
+    ]
+    for gate_id, entry in gates_by_id.items():
+        from_stage = entry.get("from_stage")
+        required_changes = {
+            requirement.get("change")
+            for requirement in entry.get("requirements", [])
+            if isinstance(requirement, dict)
+            and isinstance(requirement.get("change"), str)
+        }
+        if (
+            from_stage in changes_by_stage
+            and required_changes != changes_by_stage[from_stage]
+        ):
+            reporter.error(
+                "stage-gate-requirement-closure",
+                "{}.requirements".format(path),
+                "gate '{}' requirements must equal all changes in from_stage '{}'".format(
+                    gate_id, from_stage
+                ),
+            )
+    for populated_index, target_stage in enumerate(populated[1:], start=1):
+        target_gates = gates_by_target.get(target_stage, [])
+        if len(target_gates) != 1:
+            reporter.error(
+                "stage-gate-count",
+                path,
+                "populated stage '{}' requires exactly one gate".format(
+                    target_stage
+                ),
+            )
+            continue
+        expected_from = populated[populated_index - 1]
+        if target_gates[0].get("from_stage") != expected_from:
+            reporter.error(
+                "stage-gate-predecessor",
+                "{}.from_stage".format(path),
+                "stage '{}' must be gated by preceding populated stage '{}'".format(
+                    target_stage, expected_from
+                ),
+            )
+    for target_stage, target_gates in gates_by_target.items():
+        if target_stage in stage_positions and not changes_by_stage.get(
+            target_stage
+        ):
+            reporter.error(
+                "stage-gate-empty-target",
+                path,
+                "stage '{}' has no changes to gate".format(target_stage),
+            )
+        if len(target_gates) > 1:
+            reporter.error(
+                "duplicate-stage-target-gate",
+                path,
+                "stage '{}' has multiple gates".format(target_stage),
+            )
+
+    valid_phase_edges: Set[Tuple[str, str]] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        target_stage = entry.get("to_stage")
+        after_change = entry.get("after_change")
+        if (
+            target_stage not in stage_positions
+            or after_change not in changes
+        ):
+            continue
+        target_names = changes_by_stage.get(target_stage, set())
+        roots = {
+            name
+            for name in target_names
+            if not any(
+                other != name and _reachable(graph, name, other)
+                for other in target_names
+            )
+        }
+        for root in roots:
+            valid_phase_edges.add((root, after_change))
+            if contracts.get(root, {}).get(after_change) != (
+                "phase-gate",
+                "outcome-verified",
+            ):
+                reporter.error(
+                    "missing-stage-gate-edge",
+                    "changes.{}.depends_on".format(root),
+                    "target-stage root must directly depend on {} via phase-gate/outcome-verified".format(
+                        after_change
+                    ),
+                )
+        target_position = stage_positions[target_stage]
+        for name, change in changes.items():
+            change_stage = change.get("stage")
+            if (
+                change_stage in stage_positions
+                and stage_positions[change_stage] >= target_position
+                and not _reachable(graph, name, after_change)
+            ):
+                reporter.error(
+                    "stage-gate-closure",
+                    "changes.{}.depends_on".format(name),
+                    "change must reach stage gate '{}' after_change '{}'".format(
+                        entry.get("id"), after_change
+                    ),
+                )
+
+    for name, dependency_contracts in contracts.items():
+        for dependency, contract in dependency_contracts.items():
+            if contract[0] == "phase-gate" and (
+                name,
+                dependency,
+            ) not in valid_phase_edges:
+                reporter.error(
+                    "unexpected-stage-gate-edge",
+                    "changes.{}.depends_on".format(name),
+                    "phase-gate edge does not match a declared target-stage root",
+                )
+    return valid_phase_edges
+
+
+def validate_skill_provenance(
+    provenance: Any, reporter: Reporter, path: str = "skill_provenance"
+) -> None:
+    if not isinstance(provenance, dict):
+        reporter.error("type", path, "must be an object")
+        return
+    _reject_unknown(
+        provenance,
+        {
+            "name",
+            "nested_repo_commit",
+            "skill_tree_sha256",
+            "schema_version",
+        },
+        reporter,
+        path,
+    )
+    if provenance.get("name") != SKILL_NAME:
+        reporter.error(
+            "skill-provenance-name",
+            "{}.name".format(path),
+            "must be '{}'".format(SKILL_NAME),
+        )
+    commit = provenance.get("nested_repo_commit")
+    if not isinstance(commit, str) or not re.fullmatch(
+        r"[0-9a-f]{40}", commit
+    ):
+        reporter.error(
+            "skill-provenance-commit",
+            "{}.nested_repo_commit".format(path),
+            "must be the full lowercase 40-character nested-repository commit",
+        )
+    else:
+        actual_commit = current_skill_nested_commit()
+        if actual_commit is None:
+            reporter.error(
+                "skill-provenance-commit-unavailable",
+                "{}.nested_repo_commit".format(path),
+                "cannot resolve the executing nested-repository commit",
+            )
+        elif commit != actual_commit:
+            reporter.error(
+                "skill-provenance-commit-mismatch",
+                "{}.nested_repo_commit".format(path),
+                "does not match the executing skill checkout",
+            )
+    tree_digest = provenance.get("skill_tree_sha256")
+    if not isinstance(tree_digest, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", tree_digest
+    ):
+        reporter.error(
+            "skill-provenance-tree-format",
+            "{}.skill_tree_sha256".format(path),
+            "must be a lowercase SHA-256",
+        )
+    else:
+        actual_tree_digest = compute_skill_tree_sha256()
+        if tree_digest != actual_tree_digest:
+            reporter.error(
+                "skill-provenance-tree-mismatch",
+                "{}.skill_tree_sha256".format(path),
+                "does not match the executing skill tree",
+            )
+    if provenance.get("schema_version") != ROADMAP_SCHEMA_VERSION:
+        reporter.error(
+            "skill-provenance-schema",
+            "{}.schema_version".format(path),
+            "must match roadmap schema '{}'".format(ROADMAP_SCHEMA_VERSION),
+        )
+
+
 def validate_source_index(
     source_index: Dict[str, Any], reporter: Reporter
 ) -> None:
@@ -528,23 +1078,43 @@ def requirement_operation_conflicts(
             continue
         op_name = operation.get("op")
         local_claims: Dict[str, Set[str]] = {}
+        def identity(field: str) -> Any:
+            value = operation.get(field)
+            if isinstance(value, str) and value:
+                canonical = value.strip()
+                if canonical != value:
+                    failures.append(
+                        {
+                            "code": "requirement-identity-whitespace",
+                            "operation_index": operation_index,
+                            "identity": canonical,
+                            "field": field,
+                            "message": (
+                                "{} must not contain leading or trailing "
+                                "whitespace"
+                            ).format(field),
+                        }
+                    )
+                return canonical
+            return value
+
         if op_name == "ADDED":
-            target = operation.get("requirement")
+            target = identity("requirement")
             if isinstance(target, str) and target:
                 local_claims.setdefault(target, set()).add("target")
         elif op_name == "MODIFIED":
-            identity = operation.get("requirement")
-            if isinstance(identity, str) and identity:
-                local_claims.setdefault(identity, set()).update(
+            canonical_identity = identity("requirement")
+            if isinstance(canonical_identity, str) and canonical_identity:
+                local_claims.setdefault(canonical_identity, set()).update(
                     {"base", "target"}
                 )
         elif op_name == "REMOVED":
-            base = operation.get("requirement")
+            base = identity("requirement")
             if isinstance(base, str) and base:
                 local_claims.setdefault(base, set()).add("base")
         elif op_name == "RENAMED":
-            base = operation.get("from")
-            target = operation.get("to")
+            base = identity("from")
+            target = identity("to")
             if (
                 isinstance(base, str)
                 and base
@@ -595,6 +1165,255 @@ def requirement_operation_conflicts(
     return failures
 
 
+def validate_requirement_summaries(
+    summaries: Any,
+    change_name: str,
+    capability_id: str,
+    reporter: Reporter,
+    path: str,
+    require_nonempty: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """Validate domain-bound compact requirement summaries."""
+    by_digest: Dict[str, Dict[str, Any]] = {}
+    for index, summary in enumerate(_as_list(summaries, reporter, path)):
+        summary_path = "{}[{}]".format(path, index)
+        if not isinstance(summary, dict):
+            reporter.error("type", summary_path, "must be an object")
+            continue
+        _reject_unknown(
+            summary,
+            {"op", "summary", "summary_sha256"},
+            reporter,
+            summary_path,
+        )
+        op_name = _require_text(summary, "op", reporter, summary_path)
+        _require_text(summary, "summary", reporter, summary_path)
+        if op_name not in ALLOWED_REQUIREMENT_OPS:
+            reporter.error(
+                "invalid-requirement-op",
+                "{}.op".format(summary_path),
+                str(op_name),
+            )
+        expected_digest = requirement_summary_digest(
+            change_name, capability_id, summary
+        )
+        supplied_digest = summary.get("summary_sha256")
+        if supplied_digest != expected_digest:
+            reporter.error(
+                "requirement-summary-digest",
+                "{}.summary_sha256".format(summary_path),
+                "must content-address change, capability, op, and summary",
+            )
+        if isinstance(supplied_digest, str):
+            if supplied_digest in by_digest:
+                reporter.error(
+                    "duplicate-requirement-summary",
+                    "{}.summary_sha256".format(summary_path),
+                    supplied_digest,
+                )
+            by_digest[supplied_digest] = summary
+    if require_nonempty and not by_digest:
+        reporter.error(
+            "missing-requirement-summaries",
+            path,
+            "must contain at least one content-addressed summary",
+        )
+    return by_digest
+
+
+def validate_requirement_refinements(
+    refinements: Any,
+    operations: List[Any],
+    summaries_by_digest: Dict[str, Dict[str, Any]],
+    change_name: str,
+    capability_id: str,
+    reporter: Reporter,
+    path: str,
+) -> Dict[str, Dict[str, Any]]:
+    """Validate exact summary-to-operation mappings; seed hashes are checked later."""
+    operation_by_digest = {
+        requirement_operation_digest(change_name, capability_id, operation): operation
+        for operation in operations
+        if isinstance(operation, dict)
+    }
+    mapped_operations: Set[str] = set()
+    used_summaries: Set[str] = set()
+    by_operation: Dict[str, Dict[str, Any]] = {}
+    source_counts: Counter = Counter()
+    for index, refinement in enumerate(_as_list(refinements, reporter, path)):
+        refinement_path = "{}[{}]".format(path, index)
+        if not isinstance(refinement, dict):
+            reporter.error("type", refinement_path, "must be an object")
+            continue
+        _reject_unknown(
+            refinement,
+            {
+                "outline_sha256",
+                "summary_sha256",
+                "operation_sha256",
+                "seed_sha256",
+                "kind",
+                "rationale",
+                "source_refs",
+                "qa_disposition",
+            },
+            reporter,
+            refinement_path,
+        )
+        outline_digest = _require_text(
+            refinement, "outline_sha256", reporter, refinement_path
+        )
+        if not re.fullmatch(r"[0-9a-f]{64}", outline_digest or ""):
+            reporter.error(
+                "refinement-outline-digest-format",
+                "{}.outline_sha256".format(refinement_path),
+                "must be a lowercase SHA-256",
+            )
+        summary_digest = _require_text(
+            refinement, "summary_sha256", reporter, refinement_path
+        )
+        operation_digest = _require_text(
+            refinement, "operation_sha256", reporter, refinement_path
+        )
+        if not re.fullmatch(r"[0-9a-f]{64}", summary_digest or ""):
+            reporter.error(
+                "refinement-summary-digest-format",
+                "{}.summary_sha256".format(refinement_path),
+                "must be a lowercase SHA-256",
+            )
+        if not re.fullmatch(r"[0-9a-f]{64}", operation_digest or ""):
+            reporter.error(
+                "refinement-operation-digest-format",
+                "{}.operation_sha256".format(refinement_path),
+                "must be a lowercase SHA-256",
+            )
+        refinement_kind = _require_text(
+            refinement, "kind", reporter, refinement_path
+        )
+        if refinement_kind not in {"exact", "split", "source-correction"}:
+            reporter.error(
+                "refinement-kind",
+                "{}.kind".format(refinement_path),
+                "must be exact, split, or source-correction",
+            )
+        _require_text(refinement, "rationale", reporter, refinement_path)
+        source_refs = _as_list(
+            refinement.get("source_refs"),
+            reporter,
+            "{}.source_refs".format(refinement_path),
+        )
+        qa_disposition = refinement.get("qa_disposition")
+        if refinement_kind == "source-correction":
+            if not source_refs:
+                reporter.error(
+                    "source-correction-evidence",
+                    "{}.source_refs".format(refinement_path),
+                    "source-correction requires direct Must Read evidence",
+                )
+            if not isinstance(qa_disposition, str) or not qa_disposition.strip():
+                reporter.error(
+                    "source-correction-disposition",
+                    "{}.qa_disposition".format(refinement_path),
+                    "source-correction requires a QA disposition",
+                )
+        elif source_refs or qa_disposition is not None:
+            reporter.error(
+                "unexpected-refinement-correction-fields",
+                refinement_path,
+                "exact/split mappings require empty source_refs and null qa_disposition",
+            )
+        summary = summaries_by_digest.get(summary_digest)
+        if summaries_by_digest and summary is None:
+            reporter.error(
+                "unknown-refinement-summary",
+                "{}.summary_sha256".format(refinement_path),
+                "summary must belong to this change and capability",
+            )
+        operation = operation_by_digest.get(operation_digest)
+        if operation is None:
+            reporter.error(
+                "unknown-refinement-operation",
+                "{}.operation_sha256".format(refinement_path),
+                "operation must belong to this change and capability",
+            )
+        if (
+            summary is not None
+            and operation is not None
+            and summary.get("op") != operation.get("op")
+        ):
+            reporter.error(
+                "refinement-op-type-mismatch",
+                refinement_path,
+                "summary and full operation must use the same op type",
+            )
+        if operation_digest in mapped_operations:
+            reporter.error(
+                "duplicate-operation-refinement",
+                "{}.operation_sha256".format(refinement_path),
+                "each full operation must map exactly once",
+            )
+        mapped_operations.add(operation_digest)
+        used_summaries.add(summary_digest)
+        source_counts[summary_digest] += 1
+        by_operation[operation_digest] = refinement
+        seed_digest = refinement.get("seed_sha256")
+        if operation is not None and operation.get("op") == "REMOVED":
+            if seed_digest is not None:
+                reporter.error(
+                    "removed-refinement-seed",
+                    "{}.seed_sha256".format(refinement_path),
+                    "REMOVED refinements must use null",
+                )
+        elif not isinstance(seed_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", seed_digest
+        ):
+            reporter.error(
+                "refinement-seed-digest-format",
+                "{}.seed_sha256".format(refinement_path),
+                "non-removal refinements require a lowercase SHA-256",
+            )
+
+    missing_operations = set(operation_by_digest) - mapped_operations
+    if missing_operations:
+        reporter.error(
+            "missing-operation-refinement",
+            path,
+            "every full operation must have exactly one refinement mapping",
+        )
+    unused_summaries = set(summaries_by_digest) - used_summaries
+    if unused_summaries:
+        reporter.error(
+            "unused-requirement-summary",
+            path,
+            "every compact summary must refine to at least one full operation",
+        )
+    for operation_digest, refinement in by_operation.items():
+        source_count = source_counts[refinement.get("summary_sha256")]
+        if refinement.get("kind") == "exact" and source_count != 1:
+            reporter.error(
+                "exact-refinement-cardinality",
+                path,
+                "exact mappings require one full operation for their source",
+            )
+        if refinement.get("kind") == "split" and source_count < 2:
+            reporter.error(
+                "split-refinement-cardinality",
+                path,
+                "split mappings require at least two full operations for their source",
+            )
+    return by_operation
+
+
+def operation_target(operation: Dict[str, Any]) -> Optional[str]:
+    if operation.get("op") in {"ADDED", "MODIFIED"}:
+        value = operation.get("requirement")
+    elif operation.get("op") == "RENAMED":
+        value = operation.get("to")
+    else:
+        value = None
+    return value if isinstance(value, str) and value else None
+
+
 def _recursive_keys(value: Any) -> Iterable[str]:
     if isinstance(value, dict):
         for key, nested in value.items():
@@ -611,24 +1430,36 @@ def validate_outline(
     reporter = Reporter()
     validate_source_index(source_index, reporter)
     _, sections = _index_maps(source_index)
+    outline_version = outline.get("schema_version")
+    native_outline = outline_version == OUTLINE_SCHEMA_VERSION
+    legacy_outline = outline_version == LEGACY_OUTLINE_SCHEMA_VERSION
+    allowed_outline_fields = {
+        "schema_version",
+        "kind",
+        "anonymous_id",
+        "source_set_digest",
+        "openspec",
+        "main_specs_mode",
+        "capabilities",
+        "changes",
+        "coverage_summary",
+    }
+    if native_outline:
+        allowed_outline_fields.update({"stage_order", "stage_gates"})
     _reject_unknown(
         outline,
-        {
-            "schema_version",
-            "kind",
-            "anonymous_id",
-            "source_set_digest",
-            "openspec",
-            "main_specs_mode",
-            "capabilities",
-            "changes",
-            "coverage_summary",
-        },
+        allowed_outline_fields,
         reporter,
         "$",
     )
-    if outline.get("schema_version") != "1.0":
-        reporter.error("schema-version", "schema_version", "expected '1.0'")
+    if not (native_outline or legacy_outline):
+        reporter.error(
+            "schema-version",
+            "schema_version",
+            "expected '{}' or preserved legacy '{}'".format(
+                OUTLINE_SCHEMA_VERSION, LEGACY_OUTLINE_SCHEMA_VERSION
+            ),
+        )
     if outline.get("kind") != "openspec-roadmap-outline":
         reporter.error("kind", "kind", "expected 'openspec-roadmap-outline'")
     anonymous_id = _require_text(outline, "anonymous_id", reporter, "$")
@@ -672,6 +1503,36 @@ def validate_outline(
             "main_specs_mode",
             "must be snapshot or recompute-at-propose",
         )
+    stage_order: List[str] = []
+    if native_outline:
+        for stage_index, stage in enumerate(
+            _as_list(outline.get("stage_order"), reporter, "stage_order")
+        ):
+            if not isinstance(stage, str) or not stage.strip():
+                reporter.error(
+                    "invalid-stage",
+                    "stage_order[{}]".format(stage_index),
+                    "must be non-empty text",
+                )
+                continue
+            canonical_stage = stage.strip()
+            if canonical_stage in stage_order:
+                reporter.error(
+                    "duplicate-stage",
+                    "stage_order[{}]".format(stage_index),
+                    canonical_stage,
+                )
+                continue
+            stage_order.append(canonical_stage)
+        if not stage_order:
+            reporter.error(
+                "missing-stage-order",
+                "stage_order",
+                "must declare at least one ordered stage",
+            )
+    stage_positions = {
+        stage: index for index, stage in enumerate(stage_order)
+    }
 
     capabilities: Dict[str, Dict[str, Any]] = {}
     for index, capability in enumerate(
@@ -721,6 +1582,9 @@ def validate_outline(
     graph: Dict[str, List[str]] = {}
     contracts: Dict[str, Dict[str, Tuple[str, str]]] = {}
     cap_history: Dict[str, List[Tuple[int, str, str]]] = {}
+    role_to_changes: Dict[str, List[str]] = {
+        role: [] for role in FORWARD_TEST_ROLES
+    }
     seen_orders: Set[int] = set()
     for index, change in enumerate(
         _as_list(outline.get("changes"), reporter, "changes")
@@ -729,25 +1593,64 @@ def validate_outline(
         if not isinstance(change, dict):
             reporter.error("type", path, "must be an object")
             continue
+        allowed_change_fields = {
+            "name",
+            "order",
+            "intent",
+            "stage",
+            "depends_on",
+            "capability_impacts",
+            "evidence_sections",
+            "sizing_exception",
+        }
+        if native_outline:
+            allowed_change_fields.add("forward_test_roles")
         _reject_unknown(
             change,
-            {
-                "name",
-                "order",
-                "intent",
-                "stage",
-                "depends_on",
-                "capability_impacts",
-                "evidence_sections",
-                "sizing_exception",
-            },
+            allowed_change_fields,
             reporter,
             path,
         )
         name = _require_text(change, "name", reporter, path)
         _require_kebab(name, reporter, "{}.name".format(path))
         _require_text(change, "intent", reporter, path)
-        _require_text(change, "stage", reporter, path)
+        change_stage = _require_text(change, "stage", reporter, path)
+        if (
+            native_outline
+            and change_stage
+            and change_stage not in stage_positions
+        ):
+            reporter.error(
+                "unknown-stage",
+                "{}.stage".format(path),
+                "must appear in stage_order",
+            )
+        roles = (
+            _as_list(
+                change.get("forward_test_roles"),
+                reporter,
+                "{}.forward_test_roles".format(path),
+            )
+            if native_outline
+            else []
+        )
+        seen_roles: Set[str] = set()
+        for role in roles:
+            if role not in FORWARD_TEST_ROLES:
+                reporter.error(
+                    "invalid-forward-test-role",
+                    "{}.forward_test_roles".format(path),
+                    str(role),
+                )
+                continue
+            if role in seen_roles:
+                reporter.error(
+                    "duplicate-forward-test-role",
+                    "{}.forward_test_roles".format(path),
+                    role,
+                )
+            seen_roles.add(role)
+            role_to_changes[role].append(name)
         order = change.get("order")
         if not isinstance(order, int) or order < 1 or order in seen_orders:
             reporter.error(
@@ -820,6 +1723,18 @@ def validate_outline(
                     dep_path,
                     "requires specs-synced or archived",
                 )
+            if dep_type == "phase-gate" and gate != "outcome-verified":
+                reporter.error(
+                    "phase-gate-outcome",
+                    dep_path,
+                    "phase-gate requires outcome-verified",
+                )
+            if gate == "outcome-verified" and dep_type != "phase-gate":
+                reporter.error(
+                    "outcome-gate-type",
+                    dep_path,
+                    "outcome-verified is reserved for phase-gate",
+                )
             if dep_name in dep_contracts:
                 reporter.error("duplicate-dependency", dep_path, dep_name)
             dep_names.append(dep_name)
@@ -881,7 +1796,15 @@ def validate_outline(
                 continue
             _reject_unknown(
                 impact,
-                {"capability", "capability_effect", "requirement_ops"},
+                {
+                    "capability",
+                    "capability_effect",
+                    (
+                        "requirement_summaries"
+                        if native_outline
+                        else "requirement_ops"
+                    ),
+                },
                 reporter,
                 impact_path,
             )
@@ -906,32 +1829,47 @@ def validate_outline(
                 reporter.error(
                     "invalid-capability-effect", impact_path, effect
                 )
-            operations = _as_list(
-                impact.get("requirement_ops"),
-                reporter,
-                "{}.requirement_ops".format(impact_path),
-            )
-            if not operations:
-                reporter.error(
-                    "missing-requirement-ops",
-                    "{}.requirement_ops".format(impact_path),
-                    "must not be empty",
+            if native_outline:
+                summaries = validate_requirement_summaries(
+                    impact.get("requirement_summaries"),
+                    name,
+                    capability_id,
+                    reporter,
+                    "{}.requirement_summaries".format(impact_path),
                 )
-            if any(operation not in ALLOWED_REQUIREMENT_OPS for operation in operations):
-                reporter.error(
-                    "invalid-requirement-op",
+                summary_ops = [
+                    summary.get("op") for summary in summaries.values()
+                ]
+            else:
+                summary_ops = _as_list(
+                    impact.get("requirement_ops"),
+                    reporter,
                     "{}.requirement_ops".format(impact_path),
-                    "contains an unsupported operation",
                 )
+                if not summary_ops:
+                    reporter.error(
+                        "missing-requirement-ops",
+                        "{}.requirement_ops".format(impact_path),
+                        "must not be empty",
+                    )
+                if any(
+                    operation not in ALLOWED_REQUIREMENT_OPS
+                    for operation in summary_ops
+                ):
+                    reporter.error(
+                        "invalid-requirement-op",
+                        "{}.requirement_ops".format(impact_path),
+                        "contains an unsupported operation",
+                    )
             if effect == "introduce" and any(
-                operation != "ADDED" for operation in operations
+                operation != "ADDED" for operation in summary_ops
             ):
                 reporter.error(
                     "introduce-op-mismatch", impact_path, "only ADDED is valid"
                 )
             if effect == "retire" and (
-                not operations
-                or any(operation != "REMOVED" for operation in operations)
+                not summary_ops
+                or any(operation != "REMOVED" for operation in summary_ops)
             ):
                 reporter.error(
                     "retire-op-mismatch",
@@ -978,8 +1916,47 @@ def validate_outline(
                 )
     for cycle in _find_cycles(graph):
         reporter.error("dependency-cycle", "changes", " -> ".join(cycle))
+    valid_phase_edges: Set[Tuple[str, str]] = set()
+    if native_outline:
+        valid_phase_edges = validate_stage_gates(
+            stage_order,
+            outline.get("stage_gates"),
+            changes,
+            graph,
+            contracts,
+            reporter,
+        )
+    last_touch_edges: Set[Tuple[str, str]] = set()
+    for history in cap_history.values():
+        ordered_history = sorted(history)
+        for previous, current in zip(
+            ordered_history, ordered_history[1:]
+        ):
+            last_touch_edges.add((current[1], previous[1]))
     for name, dependencies in graph.items():
         for dependency in dependencies:
+            dependency_type = contracts.get(name, {}).get(
+                dependency, ("", "")
+            )[0]
+            if (
+                dependency_type == "behavior-baseline"
+                and (name, dependency) not in last_touch_edges
+            ):
+                reporter.error(
+                    "unexpected-behavior-baseline-edge",
+                    "changes.{}.depends_on".format(name),
+                    "behavior-baseline is reserved for an immediate capability last-touch pair",
+                )
+            if (
+                dependency_type == "behavior-baseline"
+                and (name, dependency) in last_touch_edges
+            ):
+                continue
+            if (
+                dependency_type == "phase-gate"
+                and (name, dependency) in valid_phase_edges
+            ):
+                continue
             if any(
                 via != dependency and _reachable(graph, via, dependency)
                 for via in dependencies
@@ -988,6 +1965,16 @@ def validate_outline(
                     "transitive-dependency-edge",
                     "changes.{}.depends_on".format(name),
                     dependency,
+                )
+    if native_outline:
+        for role, role_changes in role_to_changes.items():
+            if len(role_changes) != 1:
+                reporter.error(
+                    "forward-test-role-count",
+                    "changes.forward_test_roles",
+                    "role '{}' must identify exactly one representative change".format(
+                        role
+                    ),
                 )
     for capability_id, capability in capabilities.items():
         history = sorted(cap_history.get(capability_id, []))
@@ -1126,6 +2113,40 @@ def _section_ids(value: Any, result: Set[str]) -> None:
 def roadmap_outline_projection(
     roadmap: Dict[str, Any], anonymous_id: str
 ) -> Dict[str, Any]:
+    preserved_outline = next(
+        (
+            outline
+            for outline in roadmap.get("selection_evidence", {}).get(
+                "outlines", []
+            )
+            if isinstance(outline, dict)
+            and outline.get("anonymous_id") == anonymous_id
+        ),
+        {},
+    )
+    legacy_projection = (
+        preserved_outline.get("schema_version")
+        == LEGACY_OUTLINE_SCHEMA_VERSION
+    )
+    legacy_impact_slots: Dict[Tuple[str, str], List[str]] = {}
+    legacy_change_dependencies: Dict[str, List[Dict[str, Any]]] = {}
+    if legacy_projection:
+        for preserved_change in preserved_outline.get("changes", []):
+            if not isinstance(preserved_change, dict):
+                continue
+            legacy_change_dependencies[
+                str(preserved_change.get("name"))
+            ] = preserved_change.get("depends_on", [])
+            for preserved_impact in preserved_change.get(
+                "capability_impacts", []
+            ):
+                if isinstance(preserved_impact, dict):
+                    legacy_impact_slots[
+                        (
+                            preserved_change.get("name"),
+                            preserved_impact.get("capability"),
+                        )
+                    ] = preserved_impact.get("requirement_ops", [])
     coverage_by_class: Dict[str, List[str]] = {
         category: [] for category in COVERAGE_CLASSES
     }
@@ -1150,35 +2171,57 @@ def roadmap_outline_projection(
     ):
         evidence_sections: Set[str] = set()
         _section_ids(change.get("artifact_brief", {}), evidence_sections)
+        projected_impacts: List[Dict[str, Any]] = []
+        for impact in change.get("capability_impacts", []):
+            if not isinstance(impact, dict):
+                continue
+            projected_impact = {
+                "capability": impact.get("capability"),
+                "capability_effect": impact.get("capability_effect"),
+            }
+            if legacy_projection:
+                projected_impact["requirement_ops"] = legacy_impact_slots.get(
+                    (change.get("name"), impact.get("capability")), []
+                )
+            else:
+                projected_impact[
+                    "requirement_summaries"
+                ] = impact.get("requirement_summaries", [])
+            projected_impacts.append(projected_impact)
         projected_change: Dict[str, Any] = {
             "name": change.get("name"),
             "order": change.get("order"),
             "intent": change.get("intent"),
             "stage": change.get("stage"),
-            "depends_on": change.get("depends_on", []),
-            "capability_impacts": [
-                {
-                    "capability": impact.get("capability"),
-                    "capability_effect": impact.get("capability_effect"),
-                    "requirement_ops": [
-                        operation.get("op")
-                        for operation in impact.get("requirement_ops", [])
-                        if isinstance(operation, dict)
-                    ],
-                }
-                for impact in change.get("capability_impacts", [])
-                if isinstance(impact, dict)
+            "depends_on": [
+                dependency
+                for dependency in (
+                    legacy_change_dependencies.get(
+                        str(change.get("name")), []
+                    )
+                    if legacy_projection
+                    else change.get("depends_on", [])
+                )
             ],
+            "capability_impacts": projected_impacts,
             "evidence_sections": sorted(evidence_sections),
         }
+        if not legacy_projection:
+            projected_change["forward_test_roles"] = change.get(
+                "forward_test_roles", []
+            )
         if change.get("sizing_exception") is not None:
             projected_change["sizing_exception"] = change.get(
                 "sizing_exception"
             )
         changes.append(projected_change)
 
-    return {
-        "schema_version": "1.0",
+    projection = {
+        "schema_version": (
+            LEGACY_OUTLINE_SCHEMA_VERSION
+            if legacy_projection
+            else OUTLINE_SCHEMA_VERSION
+        ),
         "kind": "openspec-roadmap-outline",
         "anonymous_id": anonymous_id,
         "source_set_digest": roadmap.get("source_set_digest"),
@@ -1206,6 +2249,10 @@ def roadmap_outline_projection(
             "capability_links": capability_links,
         },
     }
+    if not legacy_projection:
+        projection["stage_order"] = roadmap.get("stage_order", [])
+        projection["stage_gates"] = roadmap.get("stage_gates", [])
+    return projection
 
 
 def _normalize_outline_projection(value: Dict[str, Any]) -> Dict[str, Any]:
@@ -1241,6 +2288,9 @@ def _normalize_outline_projection(value: Dict[str, Any]) -> Dict[str, Any]:
                         separators=(",", ":"),
                     )
                 )
+            roles = change.get("forward_test_roles")
+            if isinstance(roles, list):
+                roles.sort()
             links = change.get("depends_on")
             if isinstance(links, list):
                 links.sort(
@@ -1251,6 +2301,20 @@ def _normalize_outline_projection(value: Dict[str, Any]) -> Dict[str, Any]:
                         separators=(",", ":"),
                     )
                 )
+            impacts = change.get("capability_impacts")
+            if isinstance(impacts, list):
+                for impact in impacts:
+                    if not isinstance(impact, dict):
+                        continue
+                    summaries = impact.get("requirement_summaries")
+                    if isinstance(summaries, list):
+                        summaries.sort(
+                            key=lambda item: (
+                                item.get("summary_sha256", "")
+                                if isinstance(item, dict)
+                                else ""
+                            )
+                        )
         changes.sort(
             key=lambda item: (
                 (
@@ -1266,6 +2330,14 @@ def _normalize_outline_projection(value: Dict[str, Any]) -> Dict[str, Any]:
                     sort_keys=True,
                     separators=(",", ":"),
                 ),
+            )
+        )
+
+    stage_gates = normalized.get("stage_gates")
+    if isinstance(stage_gates, list):
+        stage_gates.sort(
+            key=lambda item: (
+                item.get("id", "") if isinstance(item, dict) else ""
             )
         )
 
@@ -1297,6 +2369,1378 @@ def _normalize_outline_projection(value: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
+def _forward_artifact_set_digest(artifacts: List[Dict[str, Any]]) -> str:
+    return _canonical_digest(
+        [
+            {
+                "kind": artifact.get("kind"),
+                "path": artifact.get("path"),
+                "content_sha256": artifact.get("content_sha256"),
+            }
+            for artifact in sorted(
+                artifacts,
+                key=lambda item: (
+                    str(item.get("kind", "")),
+                    str(item.get("path", "")),
+                ),
+            )
+        ]
+    )
+
+
+def _checked_sections_digest(
+    checked_sections: List[Dict[str, Any]]
+) -> str:
+    return _canonical_digest(
+        sorted(
+            [
+                {
+                    "section_id": item.get("section_id"),
+                    "content_sha256": item.get("content_sha256"),
+                }
+                for item in checked_sections
+            ],
+            key=lambda item: str(item.get("section_id", "")),
+        )
+    )
+
+
+def _forward_test_digest(entry: Dict[str, Any]) -> str:
+    return _canonical_digest(
+        {
+            key: value
+            for key, value in entry.items()
+            if key != "evidence_sha256"
+        }
+    )
+
+
+def validate_outline_compatibility(
+    compatibility: Any,
+    roadmap: Dict[str, Any],
+    winner_outline: Dict[str, Any],
+    winner_digest: str,
+    reporter: Reporter,
+) -> bool:
+    """Require an explicit, narrow compatibility record for preserved v1 outlines."""
+    before = len(reporter.issues)
+    path = "selection_evidence.outline_compatibility"
+    if not isinstance(compatibility, dict):
+        reporter.error("type", path, "must be an object")
+        return False
+    _reject_unknown(
+        compatibility,
+        {
+            "mode",
+            "outline_sha256",
+            "allowed_extensions",
+            "dependency_corrections",
+            "migration_verified",
+        },
+        reporter,
+        path,
+    )
+    version = winner_outline.get("schema_version")
+    expected_mode = (
+        "preserved-legacy-v1"
+        if version == LEGACY_OUTLINE_SCHEMA_VERSION
+        else "native-v1.2"
+    )
+    if compatibility.get("mode") != expected_mode:
+        reporter.error(
+            "outline-compatibility-mode",
+            "{}.mode".format(path),
+            "winner schema requires '{}'".format(expected_mode),
+        )
+    if compatibility.get("outline_sha256") != winner_digest:
+        reporter.error(
+            "outline-compatibility-digest",
+            "{}.outline_sha256".format(path),
+            "must bind the exact preserved winner bytes",
+        )
+    extensions = _as_list(
+        compatibility.get("allowed_extensions"),
+        reporter,
+        "{}.allowed_extensions".format(path),
+    )
+    expected_extensions = (
+        LEGACY_OUTLINE_EXTENSIONS
+        if version == LEGACY_OUTLINE_SCHEMA_VERSION
+        else set()
+    )
+    if (
+        len(extensions) != len(set(extensions))
+        or set(extensions) != expected_extensions
+    ):
+        reporter.error(
+            "outline-compatibility-extensions",
+            "{}.allowed_extensions".format(path),
+            "must contain exactly {}".format(
+                ", ".join(sorted(expected_extensions)) or "no extensions"
+            ),
+        )
+    corrections = _as_list(
+        compatibility.get("dependency_corrections"),
+        reporter,
+        "{}.dependency_corrections".format(path),
+    )
+    if version != LEGACY_OUTLINE_SCHEMA_VERSION:
+        if corrections:
+            reporter.error(
+                "native-outline-dependency-corrections",
+                "{}.dependency_corrections".format(path),
+                "native v1.2 outlines must already contain their final dependency graph",
+            )
+    else:
+        outline_changes = {
+            change.get("name"): change
+            for change in winner_outline.get("changes", [])
+            if isinstance(change, dict)
+        }
+        full_changes = {
+            change.get("name"): change
+            for change in roadmap.get("changes", [])
+            if isinstance(change, dict)
+        }
+        expected_corrections: Dict[
+            Tuple[str, str], Tuple[str, Dict[str, Any], Any]
+        ] = {}
+        for change_name, outline_change in outline_changes.items():
+            old_by_target = {
+                dependency.get("change"): dependency
+                for dependency in outline_change.get("depends_on", [])
+                if isinstance(dependency, dict)
+                and isinstance(dependency.get("change"), str)
+            }
+            new_by_target = {
+                dependency.get("change"): dependency
+                for dependency in full_changes.get(
+                    change_name, {}
+                ).get("depends_on", [])
+                if isinstance(dependency, dict)
+                and isinstance(dependency.get("change"), str)
+            }
+            for target in set(old_by_target) | set(new_by_target):
+                old = old_by_target.get(target)
+                new = new_by_target.get(target)
+                if old == new:
+                    continue
+                action = (
+                    "add"
+                    if old is None
+                    else "remove"
+                    if new is None
+                    else "replace"
+                )
+                expected_corrections[(str(change_name), str(target))] = (
+                    action,
+                    old,
+                    new,
+                )
+        seen_corrections: Set[Tuple[str, str]] = set()
+        for correction_index, correction in enumerate(corrections):
+            correction_path = "{}.dependency_corrections[{}]".format(
+                path, correction_index
+            )
+            if not isinstance(correction, dict):
+                reporter.error(
+                    "type", correction_path, "must be an object"
+                )
+                continue
+            _reject_unknown(
+                correction,
+                {
+                    "change",
+                    "action",
+                    "old_edge",
+                    "new_edge",
+                    "rationale",
+                    "disposition",
+                    "delta_sha256",
+                },
+                reporter,
+                correction_path,
+            )
+            change_name = _require_text(
+                correction, "change", reporter, correction_path
+            )
+            action = _require_text(
+                correction, "action", reporter, correction_path
+            )
+            old_edge = correction.get("old_edge")
+            new_edge = correction.get("new_edge")
+            target_edge = (
+                old_edge
+                if isinstance(old_edge, dict)
+                else new_edge
+                if isinstance(new_edge, dict)
+                else {}
+            )
+            target = target_edge.get("change")
+            key = (change_name, str(target))
+            if key in seen_corrections:
+                reporter.error(
+                    "duplicate-legacy-dependency-correction",
+                    correction_path,
+                    "{} -> {}".format(*key),
+                )
+            seen_corrections.add(key)
+            expected = expected_corrections.get(key)
+            if expected is None:
+                reporter.error(
+                    "unexpected-legacy-dependency-correction",
+                    correction_path,
+                    "{} -> {}".format(*key),
+                )
+            elif (
+                action != expected[0]
+                or old_edge != expected[1]
+                or new_edge != expected[2]
+            ):
+                reporter.error(
+                    "legacy-dependency-correction-mismatch",
+                    correction_path,
+                    "must exactly describe the observed legacy-to-full dependency diff",
+                )
+            if action not in {"add", "remove", "replace"}:
+                reporter.error(
+                    "legacy-dependency-correction-kind",
+                    "{}.action".format(correction_path),
+                    "must be add, remove, or replace",
+                )
+            _require_text(
+                correction, "rationale", reporter, correction_path
+            )
+            _require_text(
+                correction, "disposition", reporter, correction_path
+            )
+            expected_delta_digest = _canonical_digest(
+                {
+                    key_name: value
+                    for key_name, value in correction.items()
+                    if key_name != "delta_sha256"
+                }
+            )
+            if correction.get("delta_sha256") != expected_delta_digest:
+                reporter.error(
+                    "legacy-dependency-correction-digest",
+                    "{}.delta_sha256".format(correction_path),
+                    "must content-address the exact dependency delta and disposition",
+                )
+        if seen_corrections != set(expected_corrections):
+            reporter.error(
+                "legacy-dependency-correction-closure",
+                "{}.dependency_corrections".format(path),
+                "must record every and only dependency addition/removal/replacement, including phase-gate edges",
+            )
+    if compatibility.get("migration_verified") is not True:
+        reporter.error(
+            "outline-compatibility-unverified",
+            "{}.migration_verified".format(path),
+            "must be true after projection, refinement, and forward-test checks",
+        )
+    return len(reporter.issues) == before
+
+
+def validate_winner_refinements(
+    roadmap: Dict[str, Any],
+    winner_outline: Dict[str, Any],
+    winner_digest: str,
+    reporter: Reporter,
+) -> bool:
+    """Prove winner summary/legacy slots map to same-domain atomic operations."""
+    before = len(reporter.issues)
+    source_slots: Dict[
+        Tuple[str, str], Dict[str, Dict[str, Any]]
+    ] = {}
+    native = (
+        winner_outline.get("schema_version") == OUTLINE_SCHEMA_VERSION
+    )
+    for outline_change in winner_outline.get("changes", []):
+        if not isinstance(outline_change, dict):
+            continue
+        change_name = outline_change.get("name")
+        for outline_impact in outline_change.get(
+            "capability_impacts", []
+        ):
+            if not isinstance(outline_impact, dict):
+                continue
+            capability_id = outline_impact.get("capability")
+            domain = (change_name, capability_id)
+            slots: Dict[str, Dict[str, Any]] = {}
+            if native:
+                for summary in outline_impact.get(
+                    "requirement_summaries", []
+                ):
+                    if not isinstance(summary, dict):
+                        continue
+                    digest = summary.get("summary_sha256")
+                    if isinstance(digest, str):
+                        slots[digest] = {
+                            "op": summary.get("op"),
+                            "summary": summary.get("summary"),
+                        }
+            else:
+                for op_index, op_name in enumerate(
+                    outline_impact.get("requirement_ops", [])
+                ):
+                    if not isinstance(op_name, str):
+                        continue
+                    digest = legacy_outline_slot_digest(
+                        winner_digest,
+                        str(change_name),
+                        str(capability_id),
+                        op_index,
+                        op_name,
+                    )
+                    slots[digest] = {
+                        "op": op_name,
+                        "legacy_op_index": op_index,
+                    }
+            source_slots[domain] = slots
+
+    full_changes = {
+        change.get("name"): change
+        for change in roadmap.get("changes", [])
+        if isinstance(change, dict)
+    }
+    used_slots: Dict[Tuple[str, str], Counter] = {
+        domain: Counter() for domain in source_slots
+    }
+    for domain, slots in source_slots.items():
+        change_name, capability_id = domain
+        full_change = full_changes.get(change_name, {})
+        full_impact = next(
+            (
+                impact
+                for impact in full_change.get("capability_impacts", [])
+                if isinstance(impact, dict)
+                and impact.get("capability") == capability_id
+            ),
+            {},
+        )
+        path = "changes.{}.capability_impacts.{}".format(
+            change_name, capability_id
+        )
+        if not full_impact:
+            reporter.error(
+                "missing-refinement-domain",
+                path,
+                "winner change/capability domain is missing from full roadmap",
+            )
+            continue
+        full_summaries = full_impact.get("requirement_summaries", [])
+        if native:
+            normalized_full = sorted(
+                full_summaries,
+                key=lambda item: (
+                    item.get("summary_sha256", "")
+                    if isinstance(item, dict)
+                    else ""
+                ),
+            )
+            normalized_winner = sorted(
+                [
+                    {
+                        "op": slot.get("op"),
+                        "summary": slot.get("summary"),
+                        "summary_sha256": digest,
+                    }
+                    for digest, slot in slots.items()
+                ],
+                key=lambda item: item["summary_sha256"],
+            )
+            if normalized_full != normalized_winner:
+                reporter.error(
+                    "winner-summary-mismatch",
+                    "{}.requirement_summaries".format(path),
+                    "must preserve the selected outline summaries exactly",
+                )
+        elif full_summaries:
+            reporter.error(
+                "legacy-summary-invention",
+                "{}.requirement_summaries".format(path),
+                "preserved v1 winners use content-addressed legacy op slots; do not invent summaries",
+            )
+
+        operations = [
+            operation
+            for operation in full_impact.get("requirement_ops", [])
+            if isinstance(operation, dict)
+        ]
+        operations_by_digest = {
+            requirement_operation_digest(
+                str(change_name), str(capability_id), operation
+            ): operation
+            for operation in operations
+        }
+        mapped_operations: Set[str] = set()
+        for refinement_index, refinement in enumerate(
+            full_impact.get("requirement_refinements", [])
+        ):
+            refinement_path = (
+                "{}.requirement_refinements[{}]".format(
+                    path, refinement_index
+                )
+            )
+            if not isinstance(refinement, dict):
+                continue
+            if refinement.get("outline_sha256") != winner_digest:
+                reporter.error(
+                    "refinement-winner-digest",
+                    "{}.outline_sha256".format(refinement_path),
+                    "must bind the exact selected outline",
+                )
+            summary_digest = refinement.get("summary_sha256")
+            slot = slots.get(summary_digest)
+            if slot is None:
+                reporter.error(
+                    "cross-domain-refinement-source",
+                    "{}.summary_sha256".format(refinement_path),
+                    "must identify a source slot in the same change and capability",
+                )
+                continue
+            operation_digest = refinement.get("operation_sha256")
+            operation = operations_by_digest.get(operation_digest)
+            if operation is None:
+                reporter.error(
+                    "cross-domain-refinement-operation",
+                    "{}.operation_sha256".format(refinement_path),
+                    "must identify an operation in the same change and capability",
+                )
+                continue
+            if slot.get("op") != operation.get("op"):
+                reporter.error(
+                    "refinement-source-op-mismatch",
+                    refinement_path,
+                    "source slot and full operation must use the same op",
+                )
+            used_slots[domain][summary_digest] += 1
+            if operation_digest in mapped_operations:
+                reporter.error(
+                    "duplicate-winner-operation-refinement",
+                    refinement_path,
+                    "winner refinement must map each operation exactly once",
+                )
+            mapped_operations.add(operation_digest)
+        if set(operations_by_digest) != mapped_operations:
+            reporter.error(
+                "incomplete-winner-operation-refinement",
+                "{}.requirement_refinements".format(path),
+                "winner refinement must map every full operation exactly once",
+            )
+
+    for domain, slots in source_slots.items():
+        missing = set(slots) - set(used_slots[domain])
+        if missing:
+            reporter.error(
+                "unused-winner-source-slot",
+                "changes.{}.capability_impacts.{}.requirement_refinements".format(
+                    domain[0], domain[1]
+                ),
+                "every selected summary or preserved legacy op slot must refine to at least one operation",
+            )
+    return len(reporter.issues) == before
+
+
+def roadmap_expansion_digest(roadmap: Dict[str, Any]) -> str:
+    """Digest the final execution-bearing roadmap without circular evidence fields."""
+    return _canonical_digest(
+        {
+            "schema_version": roadmap.get("schema_version"),
+            "roadmap_id": roadmap.get("roadmap_id"),
+            "source_set_digest": roadmap.get("source_set_digest"),
+            "skill_provenance": roadmap.get("skill_provenance"),
+            "stage_order": roadmap.get("stage_order"),
+            "stage_gates": roadmap.get("stage_gates"),
+            "capabilities": roadmap.get("capabilities"),
+            "changes": roadmap.get("changes"),
+            "coverage": roadmap.get("coverage"),
+        }
+    )
+
+
+def revised_expansion_binding(
+    roadmap: Dict[str, Any], change: Dict[str, Any]
+) -> Dict[str, Any]:
+    operation_digests = sorted(
+        requirement_operation_digest(
+            str(change.get("name")),
+            str(impact.get("capability")),
+            operation,
+        )
+        for impact in change.get("capability_impacts", [])
+        if isinstance(impact, dict)
+        for operation in impact.get("requirement_ops", [])
+        if isinstance(operation, dict)
+    )
+    return {
+        "roadmap_expansion_sha256": roadmap_expansion_digest(roadmap),
+        "change_sha256": _canonical_digest(change),
+        "packet_sha256": _canonical_digest(
+            {
+                "source_set_digest": roadmap.get("source_set_digest"),
+                "change": change,
+            }
+        ),
+        "operation_sha256s": operation_digests,
+    }
+
+
+def validate_forward_tests(
+    forward_tests: Any,
+    required_historical_candidates: Set[str],
+    selected_candidate: str,
+    outline_by_id: Dict[str, Dict[str, Any]],
+    source_index: Dict[str, Any],
+    roadmap: Dict[str, Any],
+    reporter: Reporter,
+) -> bool:
+    """Validate replayable root/middle/high-risk OpenSpec forward-test evidence."""
+    before = len(reporter.issues)
+    _, source_sections = _index_maps(source_index)
+    entries = _as_list(
+        forward_tests, reporter, "selection_evidence.forward_tests"
+    )
+    entries_by_phase: Dict[
+        str, Dict[str, Dict[str, Dict[str, Any]]]
+    ] = {
+        "historical-comparison": {},
+        "revised-expansion": {},
+    }
+    full_changes = {
+        change.get("name"): change
+        for change in roadmap.get("changes", [])
+        if isinstance(change, dict)
+    }
+    for index, entry in enumerate(entries):
+        path = "selection_evidence.forward_tests[{}]".format(index)
+        if not isinstance(entry, dict):
+            reporter.error("type", path, "must be an object")
+            continue
+        _reject_unknown(
+            entry,
+            {
+                "phase",
+                "anonymous_id",
+                "role",
+                "change",
+                "outline_sha256",
+                "expansion_binding",
+                "artifacts",
+                "artifact_set_sha256",
+                "validation",
+                "source_fidelity",
+                "evidence_sha256",
+            },
+            reporter,
+            path,
+        )
+        phase = _require_text(entry, "phase", reporter, path)
+        if phase not in entries_by_phase:
+            reporter.error(
+                "invalid-forward-test-phase",
+                "{}.phase".format(path),
+                "must be historical-comparison or revised-expansion",
+            )
+            phase = "historical-comparison"
+        anonymous_id = _require_text(
+            entry, "anonymous_id", reporter, path
+        )
+        role = _require_text(entry, "role", reporter, path)
+        change_name = _require_text(entry, "change", reporter, path)
+        if anonymous_id not in outline_by_id:
+            reporter.error(
+                "unknown-forward-test-candidate",
+                "{}.anonymous_id".format(path),
+                anonymous_id,
+            )
+            continue
+        if role not in FORWARD_TEST_ROLES:
+            reporter.error(
+                "invalid-forward-test-role",
+                "{}.role".format(path),
+                str(role),
+            )
+        candidate_roles = entries_by_phase[phase].setdefault(
+            anonymous_id, {}
+        )
+        if role in candidate_roles:
+            reporter.error(
+                "duplicate-forward-test-role",
+                path,
+                "{} / {} already has role '{}'".format(
+                    phase, anonymous_id, role
+                ),
+            )
+        candidate_roles[role] = entry
+        outline = outline_by_id[anonymous_id]
+        expected_outline_digest = _canonical_digest(outline)
+        if entry.get("outline_sha256") != expected_outline_digest:
+            reporter.error(
+                "forward-test-outline-digest",
+                "{}.outline_sha256".format(path),
+                "must bind the preserved candidate outline",
+            )
+        outline_changes = {
+            item.get("name"): item
+            for item in outline.get("changes", [])
+            if isinstance(item, dict)
+        }
+        outline_change = outline_changes.get(change_name)
+        full_change = full_changes.get(change_name)
+        if phase == "historical-comparison" and outline_change is None:
+            reporter.error(
+                "unknown-forward-test-change",
+                "{}.change".format(path),
+                "change must belong to the candidate outline",
+            )
+            outline_change = {}
+        if phase == "revised-expansion" and full_change is None:
+            reporter.error(
+                "unknown-revised-forward-test-change",
+                "{}.change".format(path),
+                "revised evidence change must belong to the final full roadmap",
+            )
+            full_change = {}
+        if (
+            phase == "revised-expansion"
+            and anonymous_id != selected_candidate
+        ):
+            reporter.error(
+                "revised-forward-test-candidate",
+                "{}.anonymous_id".format(path),
+                "revised-expansion evidence is only valid for the selected candidate",
+            )
+        if (
+            phase == "historical-comparison"
+            and outline.get("schema_version") == OUTLINE_SCHEMA_VERSION
+        ):
+            expected_role_changes = [
+                item.get("name")
+                for item in outline.get("changes", [])
+                if isinstance(item, dict)
+                and role in item.get("forward_test_roles", [])
+            ]
+            if expected_role_changes != [change_name]:
+                reporter.error(
+                    "forward-test-role-target",
+                    "{}.change".format(path),
+                    "must match the candidate's unique '{}' representative".format(
+                        role
+                    ),
+                )
+        if phase == "revised-expansion":
+            expected_role_changes = [
+                item.get("name")
+                for item in roadmap.get("changes", [])
+                if isinstance(item, dict)
+                and role in item.get("forward_test_roles", [])
+            ]
+            if expected_role_changes != [change_name]:
+                reporter.error(
+                    "revised-forward-test-role-target",
+                    "{}.change".format(path),
+                    "must match the final roadmap's unique '{}' representative".format(
+                        role
+                    ),
+                )
+            expected_binding = (
+                revised_expansion_binding(roadmap, full_change)
+                if full_change
+                else {}
+            )
+            if entry.get("expansion_binding") != expected_binding:
+                reporter.error(
+                    "revised-expansion-binding",
+                    "{}.expansion_binding".format(path),
+                    "must bind the final roadmap, full change packet, and atomic operation digests",
+                )
+        elif entry.get("expansion_binding") is not None:
+            reporter.error(
+                "historical-expansion-binding",
+                "{}.expansion_binding".format(path),
+                "historical-comparison evidence must use null",
+            )
+
+        artifacts = _as_list(
+            entry.get("artifacts"),
+            reporter,
+            "{}.artifacts".format(path),
+        )
+        artifact_kinds: List[str] = []
+        artifact_paths: List[str] = []
+        valid_artifacts: List[Dict[str, Any]] = []
+        for artifact_index, artifact in enumerate(artifacts):
+            artifact_path = "{}.artifacts[{}]".format(
+                path, artifact_index
+            )
+            if not isinstance(artifact, dict):
+                reporter.error("type", artifact_path, "must be an object")
+                continue
+            _reject_unknown(
+                artifact,
+                {"kind", "path", "content", "content_sha256"},
+                reporter,
+                artifact_path,
+            )
+            kind = _require_text(
+                artifact, "kind", reporter, artifact_path
+            )
+            artifact_kinds.append(kind)
+            if kind not in FORWARD_TEST_ARTIFACT_KINDS:
+                reporter.error(
+                    "forward-test-artifact-kind",
+                    "{}.kind".format(artifact_path),
+                    str(kind),
+                )
+            relative_path = _require_text(
+                artifact, "path", reporter, artifact_path
+            )
+            artifact_paths.append(relative_path)
+            change_prefix = "openspec/changes/{}/".format(change_name)
+            if (
+                relative_path.startswith("/")
+                or ".." in Path(relative_path).parts
+                or (
+                    not relative_path.startswith(change_prefix)
+                    and not (
+                        kind == "workspace-config"
+                        and relative_path == "openspec/config.yaml"
+                    )
+                    and not (
+                        kind == "main-spec"
+                        and relative_path.startswith("openspec/specs/")
+                        and relative_path.endswith("/spec.md")
+                    )
+                )
+            ):
+                reporter.error(
+                    "forward-test-artifact-path",
+                    "{}.path".format(artifact_path),
+                    "must be a safe declared OpenSpec workspace path",
+                )
+            expected_singleton_paths = {
+                "proposal": change_prefix + "proposal.md",
+                "design": change_prefix + "design.md",
+                "tasks": change_prefix + "tasks.md",
+                "change-config": change_prefix + ".openspec.yaml",
+                "workspace-config": "openspec/config.yaml",
+            }
+            if (
+                kind in expected_singleton_paths
+                and relative_path != expected_singleton_paths[kind]
+            ):
+                reporter.error(
+                    "forward-test-artifact-materialization-path",
+                    "{}.path".format(artifact_path),
+                    "{} must use '{}'".format(
+                        kind, expected_singleton_paths[kind]
+                    ),
+                )
+            if kind == "delta-spec" and not (
+                relative_path.startswith(change_prefix + "specs/")
+                and relative_path.endswith("/spec.md")
+                and len(Path(relative_path).parts)
+                > len(Path(change_prefix).parts) + 1
+            ):
+                reporter.error(
+                    "forward-test-delta-spec-path",
+                    "{}.path".format(artifact_path),
+                    "delta-spec must preserve openspec/changes/<change>/specs/<capability>/spec.md",
+                )
+            if kind == "main-spec" and not (
+                relative_path.startswith("openspec/specs/")
+                and relative_path.endswith("/spec.md")
+                and len(Path(relative_path).parts) == 4
+            ):
+                reporter.error(
+                    "forward-test-main-spec-path",
+                    "{}.path".format(artifact_path),
+                    "main-spec must preserve openspec/specs/<capability>/spec.md",
+                )
+            _require_text(artifact, "content", reporter, artifact_path)
+            content = (
+                artifact.get("content")
+                if isinstance(artifact.get("content"), str)
+                else ""
+            )
+            if artifact.get("content_sha256") != _content_sha256(
+                content
+            ):
+                reporter.error(
+                    "forward-test-artifact-digest",
+                    "{}.content_sha256".format(artifact_path),
+                    "must bind the exact artifact content",
+                )
+            valid_artifacts.append(artifact)
+        kind_counts = Counter(artifact_kinds)
+        if any(
+            kind_counts[kind] != 1
+            for kind in FORWARD_TEST_SINGLETON_ARTIFACT_KINDS
+        ) or kind_counts["delta-spec"] < 1:
+            reporter.error(
+                "forward-test-artifact-completeness",
+                "{}.artifacts".format(path),
+                "must contain one proposal/design/tasks/change-config/workspace-config and at least one file-grained delta-spec",
+            )
+        if len(artifact_paths) != len(set(artifact_paths)):
+            reporter.error(
+                "duplicate-forward-test-artifact-path",
+                "{}.artifacts".format(path),
+                "artifact paths must be unique",
+            )
+        expected_artifact_set = _forward_artifact_set_digest(
+            valid_artifacts
+        )
+        if entry.get("artifact_set_sha256") != expected_artifact_set:
+            reporter.error(
+                "forward-test-artifact-set-digest",
+                "{}.artifact_set_sha256".format(path),
+                "must bind every replayable artifact path and content digest",
+            )
+
+        validation = entry.get("validation")
+        validation_path = "{}.validation".format(path)
+        if not isinstance(validation, dict):
+            reporter.error("type", validation_path, "must be an object")
+            validation = {}
+        _reject_unknown(
+            validation,
+            {
+                "status",
+                "command",
+                "artifact_set_sha256",
+                "raw_report_json",
+                "raw_report_sha256",
+            },
+            reporter,
+            validation_path,
+        )
+        if validation.get("status") != "PASS":
+            reporter.error(
+                "forward-test-validation-status",
+                "{}.status".format(validation_path),
+                "must be PASS",
+            )
+        expected_command = [
+            "openspec",
+            "validate",
+            change_name,
+            "--strict",
+            "--json",
+        ]
+        if validation.get("command") != expected_command:
+            reporter.error(
+                "forward-test-validation-command",
+                "{}.command".format(validation_path),
+                "must record {}".format(" ".join(expected_command)),
+            )
+        if validation.get("artifact_set_sha256") != expected_artifact_set:
+            reporter.error(
+                "forward-test-validation-artifact-set",
+                "{}.artifact_set_sha256".format(validation_path),
+                "must bind the tested artifact set",
+            )
+        raw_report = validation.get("raw_report_json")
+        if not isinstance(raw_report, str) or not raw_report.strip():
+            reporter.error(
+                "forward-test-validation-raw-report",
+                "{}.raw_report_json".format(validation_path),
+                "must preserve the non-empty raw OpenSpec JSON output",
+            )
+            raw_report = ""
+        if (
+            validation.get("raw_report_sha256")
+            != _content_sha256(raw_report)
+        ):
+            reporter.error(
+                "forward-test-validation-report-digest",
+                "{}.raw_report_sha256".format(validation_path),
+                "must bind the exact raw CLI output bytes",
+            )
+        try:
+            parsed_report = json.loads(raw_report)
+        except json.JSONDecodeError:
+            parsed_report = None
+        if not isinstance(parsed_report, dict):
+            reporter.error(
+                "forward-test-validation-report-json",
+                "{}.raw_report_json".format(validation_path),
+                "must parse as one JSON object",
+            )
+        else:
+            report_items = parsed_report.get("items")
+            totals = (
+                parsed_report.get("summary", {})
+                .get("totals", {})
+                if isinstance(parsed_report.get("summary"), dict)
+                else {}
+            )
+            valid_target_items = (
+                isinstance(report_items, list)
+                and len(report_items) == 1
+                and isinstance(report_items[0], dict)
+                and report_items[0].get("id") == change_name
+                and report_items[0].get("valid") is True
+                and report_items[0].get("issues") == []
+            )
+            valid_totals = (
+                isinstance(totals, dict)
+                and totals.get("items") == 1
+                and totals.get("passed") == 1
+                and totals.get("failed") == 0
+            )
+            if not valid_target_items or not valid_totals:
+                reporter.error(
+                    "forward-test-validation-report",
+                    "{}.raw_report_json".format(validation_path),
+                    "raw OpenSpec JSON must contain exactly the target change with valid=true/issues=[] and totals 1 passed, 0 failed",
+                )
+
+        fidelity = entry.get("source_fidelity")
+        fidelity_path = "{}.source_fidelity".format(path)
+        if not isinstance(fidelity, dict):
+            reporter.error("type", fidelity_path, "must be an object")
+            fidelity = {}
+        _reject_unknown(
+            fidelity,
+            {"status", "checked_sections", "checked_sections_sha256"},
+            reporter,
+            fidelity_path,
+        )
+        if fidelity.get("status") != "PASS":
+            reporter.error(
+                "forward-test-source-fidelity-status",
+                "{}.status".format(fidelity_path),
+                "must be PASS",
+            )
+        checked_sections = _as_list(
+            fidelity.get("checked_sections"),
+            reporter,
+            "{}.checked_sections".format(fidelity_path),
+        )
+        checked_ids: List[str] = []
+        for checked_index, checked in enumerate(checked_sections):
+            checked_path = "{}.checked_sections[{}]".format(
+                fidelity_path, checked_index
+            )
+            if not isinstance(checked, dict):
+                reporter.error("type", checked_path, "must be an object")
+                continue
+            _reject_unknown(
+                checked,
+                {"section_id", "content_sha256"},
+                reporter,
+                checked_path,
+            )
+            section_id = _require_text(
+                checked, "section_id", reporter, checked_path
+            )
+            checked_ids.append(section_id)
+            indexed = source_sections.get(section_id)
+            if indexed is None:
+                reporter.error(
+                    "unknown-forward-test-section",
+                    "{}.section_id".format(checked_path),
+                    section_id,
+                )
+            elif checked.get("content_sha256") != indexed[1].get(
+                "content_sha256"
+            ):
+                reporter.error(
+                    "forward-test-source-digest",
+                    "{}.content_sha256".format(checked_path),
+                    "must match the indexed source section",
+                )
+        if phase == "historical-comparison":
+            expected_sections = {
+                item
+                for item in outline_change.get("evidence_sections", [])
+                if isinstance(item, str)
+            }
+        else:
+            expected_sections: Set[str] = set()
+            if isinstance(full_change, dict):
+                _section_ids(
+                    full_change.get("artifact_brief", {}),
+                    expected_sections,
+                )
+        if (
+            set(checked_ids) != expected_sections
+            or len(checked_ids) != len(set(checked_ids))
+        ):
+            reporter.error(
+                "forward-test-source-fidelity-coverage",
+                "{}.checked_sections".format(fidelity_path),
+                "must check every representative change evidence section exactly once",
+            )
+        expected_checked_digest = _checked_sections_digest(
+            [
+                item
+                for item in checked_sections
+                if isinstance(item, dict)
+            ]
+        )
+        if (
+            fidelity.get("checked_sections_sha256")
+            != expected_checked_digest
+        ):
+            reporter.error(
+                "forward-test-source-fidelity-digest",
+                "{}.checked_sections_sha256".format(fidelity_path),
+                "must bind the exact checked source section set",
+            )
+        if entry.get("evidence_sha256") != _forward_test_digest(entry):
+            reporter.error(
+                "forward-test-evidence-digest",
+                "{}.evidence_sha256".format(path),
+                "must bind the complete forward-test evidence entry",
+            )
+
+    for candidate_id in required_historical_candidates:
+        role_entries = entries_by_phase[
+            "historical-comparison"
+        ].get(candidate_id, {})
+        if set(role_entries) != FORWARD_TEST_ROLES:
+            reporter.error(
+                "incomplete-forward-test-roles",
+                "selection_evidence.forward_tests",
+                "historical candidate '{}' requires root, middle, and high-risk evidence".format(
+                    candidate_id
+                ),
+            )
+    revised_roles = entries_by_phase["revised-expansion"].get(
+        selected_candidate, {}
+    )
+    if set(revised_roles) != FORWARD_TEST_ROLES:
+        reporter.error(
+            "incomplete-revised-forward-test-roles",
+            "selection_evidence.forward_tests",
+            "selected candidate requires revised-expansion root, middle, and high-risk evidence",
+        )
+    unexpected_historical = (
+        set(entries_by_phase["historical-comparison"])
+        - required_historical_candidates
+    )
+    if unexpected_historical:
+        reporter.error(
+            "unexpected-historical-forward-test-candidate",
+            "selection_evidence.forward_tests",
+            "historical evidence is only allowed for required candidates: {}".format(
+                ", ".join(sorted(unexpected_historical))
+            ),
+        )
+    unexpected_revised = set(
+        entries_by_phase["revised-expansion"]
+    ) - {selected_candidate}
+    if unexpected_revised:
+        reporter.error(
+            "unexpected-revised-forward-test-candidate",
+            "selection_evidence.forward_tests",
+            "revised evidence is only allowed for the selected candidate",
+        )
+    return len(reporter.issues) == before
+
+
+def validate_forward_test_evaluation(
+    evaluation: Any,
+    forward_tests: Any,
+    required_historical_candidates: Set[str],
+    selected_candidate: str,
+    reporter: Reporter,
+) -> bool:
+    """Lock the decision using independent quality verdicts over exact evidence."""
+    before = len(reporter.issues)
+    path = "selection_evidence.forward_test_evaluation"
+    if not isinstance(evaluation, dict):
+        reporter.error("type", path, "must be an object")
+        return False
+    _reject_unknown(
+        evaluation,
+        {
+            "required_historical_candidates",
+            "results",
+            "selected_candidate",
+            "selection_lock",
+            "selection_rationale",
+            "evaluation_sha256",
+        },
+        reporter,
+        path,
+    )
+    candidates = _as_list(
+        evaluation.get("required_historical_candidates"),
+        reporter,
+        "{}.required_historical_candidates".format(path),
+    )
+    if (
+        candidates != sorted(required_historical_candidates)
+        or len(candidates) != len(set(candidates))
+    ):
+        reporter.error(
+            "forward-test-evaluation-candidates",
+            "{}.required_historical_candidates".format(path),
+            "must equal the historical candidates required by the score-gap rule",
+        )
+    evidence_by_key = {
+        (
+            entry.get("phase"),
+            entry.get("anonymous_id"),
+            entry.get("role"),
+        ): entry.get("evidence_sha256")
+        for entry in (
+            forward_tests if isinstance(forward_tests, list) else []
+        )
+        if isinstance(entry, dict)
+    }
+    expected_keys = {
+        ("historical-comparison", candidate_id, role)
+        for candidate_id in required_historical_candidates
+        for role in FORWARD_TEST_ROLES
+    } | {
+        ("revised-expansion", selected_candidate, role)
+        for role in FORWARD_TEST_ROLES
+    }
+    seen_keys: Set[Tuple[str, str, str]] = set()
+    selected_quality_failures: List[Tuple[str, str]] = []
+    for result_index, result in enumerate(
+        _as_list(
+            evaluation.get("results"),
+            reporter,
+            "{}.results".format(path),
+        )
+    ):
+        result_path = "{}.results[{}]".format(path, result_index)
+        if not isinstance(result, dict):
+            reporter.error("type", result_path, "must be an object")
+            continue
+        _reject_unknown(
+            result,
+            {
+                "phase",
+                "anonymous_id",
+                "role",
+                "evidence_sha256",
+                "strict_status",
+                "independent_quality_status",
+                "rationale",
+                "result_sha256",
+            },
+            reporter,
+            result_path,
+        )
+        phase = _require_text(result, "phase", reporter, result_path)
+        anonymous_id = _require_text(
+            result, "anonymous_id", reporter, result_path
+        )
+        role = _require_text(result, "role", reporter, result_path)
+        key = (phase, anonymous_id, role)
+        if key in seen_keys:
+            reporter.error(
+                "duplicate-forward-test-evaluation-result",
+                result_path,
+                "{} / {} / {}".format(*key),
+            )
+        seen_keys.add(key)
+        if key not in expected_keys:
+            reporter.error(
+                "unexpected-forward-test-evaluation-result",
+                result_path,
+                "{} / {} / {}".format(*key),
+            )
+        if result.get("evidence_sha256") != evidence_by_key.get(key):
+            reporter.error(
+                "forward-test-evaluation-evidence",
+                "{}.evidence_sha256".format(result_path),
+                "must bind the exact phase/candidate/role evidence entry",
+            )
+        if result.get("strict_status") != "PASS":
+            reporter.error(
+                "forward-test-evaluation-strict-status",
+                "{}.strict_status".format(result_path),
+                "all preserved OpenSpec strict validations must remain PASS",
+            )
+        quality_status = result.get("independent_quality_status")
+        if quality_status not in {"PASS", "FAIL"}:
+            reporter.error(
+                "forward-test-independent-quality-status",
+                "{}.independent_quality_status".format(result_path),
+                "must be PASS or FAIL",
+            )
+        if (
+            phase == "revised-expansion"
+            and anonymous_id == selected_candidate
+            and quality_status != "PASS"
+        ):
+            selected_quality_failures.append((phase, role))
+        _require_text(result, "rationale", reporter, result_path)
+        expected_result_digest = _canonical_digest(
+            {
+                key_name: value
+                for key_name, value in result.items()
+                if key_name != "result_sha256"
+            }
+        )
+        if result.get("result_sha256") != expected_result_digest:
+            reporter.error(
+                "forward-test-evaluation-result-digest",
+                "{}.result_sha256".format(result_path),
+                "must content-address the independent verdict",
+            )
+    if seen_keys != expected_keys:
+        reporter.error(
+            "forward-test-evaluation-closure",
+            "{}.results".format(path),
+            "must evaluate every required historical and revised evidence entry exactly once",
+        )
+    if selected_quality_failures:
+        reporter.error(
+            "selected-forward-test-quality-failure",
+            "{}.results".format(path),
+            "selected candidate must independently PASS all revised-expansion roles",
+        )
+    if evaluation.get("selected_candidate") != selected_candidate:
+        reporter.error(
+            "forward-test-evaluation-winner",
+            "{}.selected_candidate".format(path),
+            "must match the final selected candidate",
+        )
+    if evaluation.get("selection_lock") != "confirmed":
+        reporter.error(
+            "forward-test-selection-lock",
+            "{}.selection_lock".format(path),
+            "must be confirmed; otherwise update evaluation and winner",
+        )
+    _require_text(
+        evaluation, "selection_rationale", reporter, path
+    )
+    expected_evaluation_digest = _canonical_digest(
+        {
+            key: value
+            for key, value in evaluation.items()
+            if key != "evaluation_sha256"
+        }
+    )
+    if evaluation.get("evaluation_sha256") != expected_evaluation_digest:
+        reporter.error(
+            "forward-test-evaluation-digest",
+            "{}.evaluation_sha256".format(path),
+            "must bind the final independent comparison and selection lock",
+        )
+    return len(reporter.issues) == before
+
+
+def validate_preserved_legacy_outlines(
+    records: Any,
+    outline_by_id: Dict[str, Dict[str, Any]],
+    reporter: Reporter,
+) -> bool:
+    """Preserve the exact UTF-8 bytes of every embedded legacy v1 outline."""
+    before = len(reporter.issues)
+    path = "selection_evidence.preserved_legacy_outlines"
+    entries = _as_list(records, reporter, path)
+    expected_ids = {
+        anonymous_id
+        for anonymous_id, outline in outline_by_id.items()
+        if outline.get("schema_version") == LEGACY_OUTLINE_SCHEMA_VERSION
+    }
+    seen: Set[str] = set()
+    for index, entry in enumerate(entries):
+        entry_path = "{}[{}]".format(path, index)
+        if not isinstance(entry, dict):
+            reporter.error("type", entry_path, "must be an object")
+            continue
+        _reject_unknown(
+            entry,
+            {
+                "anonymous_id",
+                "outline_sha256",
+                "encoding",
+                "bytes_base64",
+                "bytes_sha256",
+            },
+            reporter,
+            entry_path,
+        )
+        anonymous_id = _require_text(
+            entry, "anonymous_id", reporter, entry_path
+        )
+        if anonymous_id in seen:
+            reporter.error(
+                "duplicate-preserved-legacy-outline",
+                "{}.anonymous_id".format(entry_path),
+                anonymous_id,
+            )
+        seen.add(anonymous_id)
+        outline = outline_by_id.get(anonymous_id)
+        if (
+            outline is None
+            or outline.get("schema_version")
+            != LEGACY_OUTLINE_SCHEMA_VERSION
+        ):
+            reporter.error(
+                "unexpected-preserved-legacy-outline",
+                "{}.anonymous_id".format(entry_path),
+                anonymous_id,
+            )
+            continue
+        if entry.get("outline_sha256") != _canonical_digest(outline):
+            reporter.error(
+                "preserved-legacy-outline-digest",
+                "{}.outline_sha256".format(entry_path),
+                "must bind the exact parsed legacy outline",
+            )
+        if entry.get("encoding") != "utf-8":
+            reporter.error(
+                "preserved-legacy-outline-encoding",
+                "{}.encoding".format(entry_path),
+                "must be utf-8",
+            )
+        raw_base64 = entry.get("bytes_base64")
+        try:
+            raw = base64.b64decode(
+                raw_base64, validate=True
+            ) if isinstance(raw_base64, str) else b""
+        except (ValueError, TypeError):
+            raw = b""
+        if not raw:
+            reporter.error(
+                "preserved-legacy-outline-bytes",
+                "{}.bytes_base64".format(entry_path),
+                "must contain the original non-empty JSON bytes",
+            )
+            continue
+        if entry.get("bytes_sha256") != hashlib.sha256(raw).hexdigest():
+            reporter.error(
+                "preserved-legacy-outline-byte-digest",
+                "{}.bytes_sha256".format(entry_path),
+                "must bind the original outline bytes",
+            )
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as error:
+            reporter.error(
+                "preserved-legacy-outline-json",
+                "{}.bytes_base64".format(entry_path),
+                str(error),
+            )
+            continue
+        if decoded != outline:
+            reporter.error(
+                "preserved-legacy-outline-content",
+                "{}.bytes_base64".format(entry_path),
+                "original bytes must parse to the embedded legacy outline exactly",
+            )
+    if seen != expected_ids:
+        reporter.error(
+            "preserved-legacy-outline-closure",
+            path,
+            "must preserve exact bytes for every and only legacy v1 outline",
+        )
+    return len(reporter.issues) == before
+
+
 def validate_selection_evidence(
     evidence: Any,
     roadmap: Dict[str, Any],
@@ -1314,16 +3758,20 @@ def validate_selection_evidence(
             "validations",
             "evaluation",
             "winner",
+            "outline_compatibility",
+            "forward_tests",
+            "forward_test_evaluation",
+            "preserved_legacy_outlines",
             "borrow_record",
         },
         reporter,
         "selection_evidence",
     )
-    if evidence.get("protocol") != "anonymous-outline-v1":
+    if evidence.get("protocol") != "anonymous-outline-v2":
         reporter.error(
             "selection-protocol",
             "selection_evidence.protocol",
-            "expected anonymous-outline-v1",
+            "expected anonymous-outline-v2",
         )
     outlines = _as_list(
         evidence.get("outlines"), reporter, "selection_evidence.outlines"
@@ -1358,6 +3806,11 @@ def validate_selection_evidence(
                     anonymous_id
                 ),
             )
+    legacy_preservation_ok = validate_preserved_legacy_outlines(
+        evidence.get("preserved_legacy_outlines"),
+        outline_by_id,
+        reporter,
+    )
 
     validations = _as_list(
         evidence.get("validations"),
@@ -1569,6 +4022,40 @@ def validate_selection_evidence(
             "selection_evidence.evaluation.selected_candidate",
             "must identify one preserved outline",
         )
+    eligible_candidates = sorted(
+        [
+            candidate
+            for candidate in candidate_by_id.values()
+            if not candidate.get("vetoes")
+            and isinstance(candidate.get("weighted_total"), (int, float))
+        ],
+        key=lambda candidate: (
+            -candidate["weighted_total"],
+            str(candidate.get("anonymous_id", "")),
+        ),
+    )
+    if (
+        eligible_candidates
+        and selected
+        and eligible_candidates[0].get("anonymous_id") != selected
+    ):
+        reporter.error(
+            "selected-candidate-not-top-ranked",
+            "selection_evidence.evaluation.selected_candidate",
+            "must select the highest-scoring non-vetoed candidate",
+        )
+    required_forward_candidates: Set[str] = (
+        {selected} if selected in outline_by_id else set()
+    )
+    if (
+        len(eligible_candidates) >= 2
+        and eligible_candidates[0]["weighted_total"]
+        - eligible_candidates[1]["weighted_total"]
+        < 5
+    ):
+        required_forward_candidates.add(
+            eligible_candidates[1]["anonymous_id"]
+        )
 
     winner = evidence.get("winner")
     if not isinstance(winner, dict):
@@ -1611,6 +4098,10 @@ def validate_selection_evidence(
             "must be a lowercase 64-character SHA-256",
         )
     winner_outline = outline_by_id.get(winner_id)
+    projection_ok = False
+    winner_digest_ok = False
+    compatibility_ok = False
+    refinement_ok = False
     if winner_outline:
         expected_digest = _canonical_digest(winner_outline)
         if winner_digest != expected_digest:
@@ -1619,6 +4110,8 @@ def validate_selection_evidence(
                 "selection_evidence.winner.outline_sha256",
                 "does not match the selected outline",
             )
+        else:
+            winner_digest_ok = True
         projection = roadmap_outline_projection(roadmap, winner_id)
         if _normalize_outline_projection(
             projection
@@ -1628,11 +4121,65 @@ def validate_selection_evidence(
                 "selection_evidence.winner",
                 "full roadmap capability/DAG/coverage projection differs from the winner outline",
             )
+        else:
+            projection_ok = True
+        if isinstance(winner_digest, str):
+            compatibility_ok = validate_outline_compatibility(
+                evidence.get("outline_compatibility"),
+                roadmap,
+                winner_outline,
+                winner_digest,
+                reporter,
+            )
+            refinement_ok = validate_winner_refinements(
+                roadmap,
+                winner_outline,
+                winner_digest,
+                reporter,
+            )
+    else:
+        validate_outline_compatibility(
+            evidence.get("outline_compatibility"),
+            roadmap,
+            {},
+            str(winner_digest or ""),
+            reporter,
+        )
+    forward_ok = validate_forward_tests(
+        evidence.get("forward_tests"),
+        required_forward_candidates,
+        selected,
+        outline_by_id,
+        source_index,
+        roadmap,
+        reporter,
+    )
+    forward_evaluation_ok = validate_forward_test_evaluation(
+        evidence.get("forward_test_evaluation"),
+        evidence.get("forward_tests"),
+        required_forward_candidates,
+        selected,
+        reporter,
+    )
     if winner.get("expansion_verified") is not True:
         reporter.error(
             "winner-expansion-unverified",
             "selection_evidence.winner.expansion_verified",
-            "must be true after deterministic projection validation",
+            "must be true after projection, refinement, compatibility, and forward-test validation",
+        )
+    elif not (
+        winner_digest_ok
+        and projection_ok
+        and compatibility_ok
+        and refinement_ok
+        and forward_ok
+        and forward_evaluation_ok
+        and legacy_preservation_ok
+    ):
+        reporter.error(
+            "winner-expansion-proof-failed",
+            "selection_evidence.winner.expansion_verified",
+            "cannot be true while any required expansion proof is incomplete or invalid",
         )
 
     borrow_record = _as_list(
@@ -1686,11 +4233,13 @@ def validate_roadmap(
         {
             "schema_version",
             "kind",
+            "skill_provenance",
             "roadmap_id",
             "title",
             "lens",
             "planning_profile",
             "stage_order",
+            "stage_gates",
             "openspec",
             "main_specs_baseline",
             "source_set_digest",
@@ -1715,8 +4264,13 @@ def validate_roadmap(
     }
     provenance_registry: List[Dict[str, str]] = []
 
-    if roadmap.get("schema_version") != "1.1":
-        reporter.error("schema-version", "schema_version", "expected '1.1'")
+    if roadmap.get("schema_version") != ROADMAP_SCHEMA_VERSION:
+        reporter.error(
+            "schema-version",
+            "schema_version",
+            "expected '{}'".format(ROADMAP_SCHEMA_VERSION),
+        )
+    validate_skill_provenance(roadmap.get("skill_provenance"), reporter)
     if roadmap.get("kind") != "openspec-change-roadmap":
         reporter.error(
             "kind", "kind", "expected 'openspec-change-roadmap'"
@@ -1941,6 +4495,10 @@ def validate_roadmap(
     graph: Dict[str, List[str]] = {}
     dependencies_by_change: Dict[str, Dict[str, Tuple[str, str]]] = {}
     cap_history: Dict[str, List[Tuple[int, str, str]]] = {}
+    role_to_changes: Dict[str, List[str]] = {
+        role: [] for role in FORWARD_TEST_ROLES
+    }
+    correction_ref_scopes: List[Tuple[str, str, str]] = []
 
     for index, change in enumerate(changes_list):
         path = "changes[{}]".format(index)
@@ -1956,9 +4514,11 @@ def validate_roadmap(
                 "title",
                 "intent",
                 "stage",
+                "forward_test_roles",
                 "depends_on",
                 "capability_impacts",
                 "sizing_exception",
+                "atomic_fanout_exception",
                 "scope",
                 "enablers",
                 "artifact_brief",
@@ -1990,6 +4550,28 @@ def validate_roadmap(
                 "{}.stage".format(path),
                 "must appear in stage_order",
             )
+        roles = _as_list(
+            change.get("forward_test_roles"),
+            reporter,
+            "{}.forward_test_roles".format(path),
+        )
+        seen_roles: Set[str] = set()
+        for role in roles:
+            if role not in FORWARD_TEST_ROLES:
+                reporter.error(
+                    "invalid-forward-test-role",
+                    "{}.forward_test_roles".format(path),
+                    str(role),
+                )
+                continue
+            if role in seen_roles:
+                reporter.error(
+                    "duplicate-forward-test-role",
+                    "{}.forward_test_roles".format(path),
+                    role,
+                )
+            seen_roles.add(role)
+            role_to_changes[role].append(name)
         order = change.get("order")
         if not isinstance(order, int) or order < 1:
             reporter.error("invalid-order", "{}.order".format(path), "must be a positive integer")
@@ -2054,6 +4636,21 @@ def validate_roadmap(
                     dep_path,
                     "behavior-baseline dependencies require specs-synced or archived",
                 )
+            if (
+                dependency_type == "phase-gate"
+                and gate != "outcome-verified"
+            ):
+                reporter.error(
+                    "phase-gate-outcome",
+                    dep_path,
+                    "phase-gate requires outcome-verified",
+                )
+            if gate == "outcome-verified" and dependency_type != "phase-gate":
+                reporter.error(
+                    "outcome-gate-type",
+                    dep_path,
+                    "outcome-verified is reserved for phase-gate",
+                )
             if dep_name in dependency_contracts:
                 reporter.error("duplicate-dependency", dep_path, dep_name)
             dependency_names.append(dep_name)
@@ -2075,6 +4672,9 @@ def validate_roadmap(
         touched: List[str] = []
         seen_impacts: Set[str] = set()
         impact_by_capability: Dict[str, Dict[str, Any]] = {}
+        refinements_by_capability: Dict[
+            str, Dict[str, Dict[str, Any]]
+        ] = {}
         for impact_index, impact in enumerate(impacts):
             impact_path = "{}.capability_impacts[{}]".format(path, impact_index)
             if not isinstance(impact, dict):
@@ -2085,7 +4685,9 @@ def validate_roadmap(
                 {
                     "capability",
                     "capability_effect",
+                    "requirement_summaries",
                     "requirement_ops",
+                    "requirement_refinements",
                     "expected_base",
                 },
                 reporter,
@@ -2184,6 +4786,65 @@ def validate_roadmap(
                     ),
                     conflict["message"],
                 )
+            summaries_by_digest = validate_requirement_summaries(
+                impact.get("requirement_summaries"),
+                name,
+                capability_id,
+                reporter,
+                "{}.requirement_summaries".format(impact_path),
+                require_nonempty=False,
+            )
+            refinements_by_capability[
+                capability_id
+            ] = validate_requirement_refinements(
+                impact.get("requirement_refinements"),
+                requirement_ops,
+                summaries_by_digest,
+                name,
+                capability_id,
+                reporter,
+                "{}.requirement_refinements".format(impact_path),
+            )
+            for refinement_index, refinement in enumerate(
+                impact.get("requirement_refinements", [])
+            ):
+                if not isinstance(refinement, dict):
+                    continue
+                validate_refs(
+                    refinement.get("source_refs"),
+                    "refinement",
+                    reporter,
+                    "{}.requirement_refinements[{}].source_refs".format(
+                        impact_path, refinement_index
+                    ),
+                    documents,
+                    sections,
+                    used_sections,
+                    require_nonempty=(
+                        refinement.get("kind") == "source-correction"
+                    ),
+                    expected_read_class="must-read",
+                    read_sections=read_sections,
+                    registry=provenance_registry,
+                )
+                if refinement.get("kind") == "source-correction":
+                    for source_ref in refinement.get("source_refs", []):
+                        if isinstance(source_ref, dict) and isinstance(
+                            source_ref.get("section_id"), str
+                        ):
+                            correction_ref_scopes.append(
+                                (
+                                    source_ref["section_id"],
+                                    capability_id,
+                                    "{}.requirement_refinements[{}]".format(
+                                        impact_path, refinement_index
+                                    ),
+                                )
+                            )
+            summary_op_names = [
+                summary.get("op")
+                for summary in summaries_by_digest.values()
+            ]
             if effect == "introduce" and any(
                 op_name != "ADDED" for op_name in op_names
             ):
@@ -2192,6 +4853,14 @@ def validate_roadmap(
                     "{}.requirement_ops".format(impact_path),
                     "introduce impacts may contain only ADDED operations",
                 )
+            if effect == "introduce" and any(
+                op_name != "ADDED" for op_name in summary_op_names
+            ):
+                reporter.error(
+                    "introduce-summary-mismatch",
+                    "{}.requirement_summaries".format(impact_path),
+                    "introduce summaries may contain only ADDED",
+                )
             if effect == "retire" and (
                 not op_names or any(op_name != "REMOVED" for op_name in op_names)
             ):
@@ -2199,6 +4868,18 @@ def validate_roadmap(
                     "retire-op-mismatch",
                     "{}.requirement_ops".format(impact_path),
                     "retire impacts may contain only REMOVED operations",
+                )
+            if effect == "retire" and (
+                not summary_op_names
+                or any(
+                    op_name != "REMOVED"
+                    for op_name in summary_op_names
+                )
+            ):
+                reporter.error(
+                    "retire-summary-mismatch",
+                    "{}.requirement_summaries".format(impact_path),
+                    "retire summaries may contain only REMOVED",
                 )
 
             expected_base = impact.get("expected_base")
@@ -2410,6 +5091,7 @@ def validate_roadmap(
                 "{}.requirement_seeds".format(spec_path),
             )
             seed_names: List[str] = []
+            seeds_by_name: Dict[str, Dict[str, Any]] = {}
             for seed_index, seed in enumerate(seeds):
                 seed_path = "{}.requirement_seeds[{}]".format(spec_path, seed_index)
                 if not isinstance(seed, dict):
@@ -2428,8 +5110,19 @@ def validate_roadmap(
                 )
                 seed_count += 1
                 seed_name = _require_text(seed, "name", reporter, seed_path)
+                raw_seed_name = seed.get("name")
+                if (
+                    isinstance(raw_seed_name, str)
+                    and raw_seed_name != raw_seed_name.strip()
+                ):
+                    reporter.error(
+                        "requirement-identity-whitespace",
+                        "{}.name".format(seed_path),
+                        "requirement seed name must not contain leading or trailing whitespace",
+                    )
                 if seed_name:
                     seed_names.append(seed_name)
+                    seeds_by_name[seed_name] = seed
                 _require_text(seed, "behavior", reporter, seed_path)
                 scenarios = _as_list(
                     seed.get("scenario_obligations"),
@@ -2510,19 +5203,89 @@ def validate_roadmap(
                         ", ".join(extra_seed_names)
                     ),
                 )
+            refinements = refinements_by_capability.get(cap_id, {})
+            for operation in impact.get("requirement_ops", []):
+                if not isinstance(operation, dict):
+                    continue
+                operation_digest = requirement_operation_digest(
+                    name, cap_id, operation
+                )
+                refinement = refinements.get(operation_digest)
+                target = operation_target(operation)
+                if target is None or refinement is None:
+                    continue
+                seed = seeds_by_name.get(target)
+                if seed is None:
+                    continue
+                expected_seed_digest = requirement_seed_digest(
+                    name, cap_id, seed
+                )
+                if refinement.get("seed_sha256") != expected_seed_digest:
+                    reporter.error(
+                        "refinement-seed-digest",
+                        "{}.requirement_refinements".format(path),
+                        "seed digest must bind the exact same-change, same-capability seed",
+                    )
         if set(spec_caps) != set(touched) or len(spec_caps) != len(set(spec_caps)):
             reporter.error(
                 "spec-capability-coverage",
                 "{}.artifact_brief.specs".format(path),
                 "must contain exactly one specs brief for every new/modified capability",
             )
+        fanout_exception = change.get("atomic_fanout_exception")
         if seed_count > 10:
-            reporter.warning(
-                "too-many-deltas",
-                "{}.artifact_brief.specs".format(path),
-                "{} requirement seeds exceed OpenSpec's 10-delta split guidance".format(
-                    seed_count
-                ),
+            fanout_path = "{}.atomic_fanout_exception".format(path)
+            if not isinstance(fanout_exception, dict):
+                reporter.error(
+                    "atomic-fanout-exception-required",
+                    fanout_path,
+                    "{} atomic requirement seeds require a structure-bound exception".format(
+                        seed_count
+                    ),
+                )
+            else:
+                _reject_unknown(
+                    fanout_exception,
+                    {
+                        "operation_count",
+                        "validation_role",
+                        "rationale",
+                        "disposition",
+                    },
+                    reporter,
+                    fanout_path,
+                )
+                if fanout_exception.get("operation_count") != seed_count:
+                    reporter.error(
+                        "atomic-fanout-operation-count",
+                        "{}.operation_count".format(fanout_path),
+                        "must equal the exact non-removal operation/seed count {}".format(
+                            seed_count
+                        ),
+                    )
+                if fanout_exception.get("validation_role") != "root":
+                    reporter.error(
+                        "atomic-fanout-validation-role",
+                        "{}.validation_role".format(fanout_path),
+                        "must require revised root forward-test evidence",
+                    )
+                if "root" not in roles:
+                    reporter.error(
+                        "atomic-fanout-root-binding",
+                        "{}.forward_test_roles".format(path),
+                        "the exception change must be the root forward-test representative",
+                    )
+                _require_text(
+                    fanout_exception, "rationale", reporter, fanout_path
+                )
+                _require_text(
+                    fanout_exception, "disposition", reporter, fanout_path
+                )
+        elif fanout_exception is not None:
+            reporter.error(
+                "unnecessary-atomic-fanout-exception",
+                "{}.atomic_fanout_exception".format(path),
+                "only changes with more than 10 atomic seeds may declare this exception",
             )
 
         verification = _as_list(
@@ -2556,8 +5319,47 @@ def validate_roadmap(
                     )
     for cycle in _find_cycles(graph):
         reporter.error("dependency-cycle", "changes", " -> ".join(cycle))
+    valid_phase_edges = validate_stage_gates(
+        stage_order,
+        roadmap.get("stage_gates"),
+        changes,
+        graph,
+        dependencies_by_change,
+        reporter,
+    )
+
+    last_touch_edges: Set[Tuple[str, str]] = set()
+    for history in cap_history.values():
+        ordered_history = sorted(history)
+        for previous, current in zip(
+            ordered_history, ordered_history[1:]
+        ):
+            last_touch_edges.add((current[1], previous[1]))
+
     for name, dependencies in graph.items():
         for dependency in dependencies:
+            dependency_type = dependencies_by_change.get(name, {}).get(
+                dependency, ("", "")
+            )[0]
+            if (
+                dependency_type == "behavior-baseline"
+                and (name, dependency) not in last_touch_edges
+            ):
+                reporter.error(
+                    "unexpected-behavior-baseline-edge",
+                    "changes.{}.depends_on".format(name),
+                    "behavior-baseline is reserved for an immediate capability last-touch pair",
+                )
+            if (
+                dependency_type == "phase-gate"
+                and (name, dependency) in valid_phase_edges
+            ):
+                continue
+            if (
+                dependency_type == "behavior-baseline"
+                and (name, dependency) in last_touch_edges
+            ):
+                continue
             for via in dependencies:
                 if via != dependency and _reachable(graph, via, dependency):
                     reporter.error(
@@ -2568,6 +5370,16 @@ def validate_roadmap(
                         ),
                     )
                     break
+
+    for role, role_changes in role_to_changes.items():
+        if len(role_changes) != 1:
+            reporter.error(
+                "forward-test-role-count",
+                "changes.forward_test_roles",
+                "role '{}' must identify exactly one representative change".format(
+                    role
+                ),
+            )
 
     for cap_id, capability in capabilities.items():
         lifecycle = capability.get("lifecycle")
@@ -2678,6 +5490,7 @@ def validate_roadmap(
 
     milestones_list = _as_list(roadmap.get("milestones"), reporter, "milestones")
     milestone_ids: Set[str] = set()
+    milestones_by_id: Dict[str, Dict[str, Any]] = {}
     for index, milestone in enumerate(milestones_list):
         path = "milestones[{}]".format(index)
         if not isinstance(milestone, dict):
@@ -2702,6 +5515,7 @@ def validate_roadmap(
         if milestone_id in milestone_ids:
             reporter.error("duplicate-milestone", "{}.id".format(path), milestone_id)
         milestone_ids.add(milestone_id)
+        milestones_by_id[milestone_id] = milestone
         if milestone_id in changes or milestone_id in enablers:
             reporter.error(
                 "kind-id-collision", "{}.id".format(path), milestone_id
@@ -2720,10 +5534,24 @@ def validate_roadmap(
         )
         if not milestone_changes:
             reporter.error("empty-milestone", "{}.changes".format(path), "must not be empty")
+        if len(milestone_changes) != len(set(milestone_changes)):
+            reporter.error(
+                "duplicate-milestone-change",
+                "{}.changes".format(path),
+                "must not contain duplicate changes",
+            )
         for change_name in milestone_changes:
             if change_name not in changes:
                 reporter.error(
                     "unknown-milestone-change", "{}.changes".format(path), str(change_name)
+                )
+            elif changes[change_name].get("stage") != milestone_stage:
+                reporter.error(
+                    "milestone-change-stage",
+                    "{}.changes".format(path),
+                    "{} does not belong to milestone stage '{}'".format(
+                        change_name, milestone_stage
+                    ),
                 )
         if not _as_list(
             milestone.get("verification"), reporter, "{}.verification".format(path)
@@ -2745,6 +5573,45 @@ def validate_roadmap(
             read_sections=read_sections,
             registry=provenance_registry,
         )
+
+    for gate_index, stage_gate in enumerate(
+        roadmap.get("stage_gates", [])
+    ):
+        if not isinstance(stage_gate, dict):
+            continue
+        gate_path = "stage_gates[{}]".format(gate_index)
+        milestone_id = stage_gate.get("milestone")
+        milestone = milestones_by_id.get(milestone_id)
+        if milestone is None:
+            reporter.error(
+                "unknown-stage-gate-milestone",
+                "{}.milestone".format(gate_path),
+                str(milestone_id),
+            )
+            continue
+        if milestone.get("stage") != stage_gate.get("from_stage"):
+            reporter.error(
+                "stage-gate-milestone-stage",
+                "{}.milestone".format(gate_path),
+                "milestone must belong to from_stage",
+            )
+        milestone_changes = {
+            change_name
+            for change_name in milestone.get("changes", [])
+            if isinstance(change_name, str)
+        }
+        requirement_changes = {
+            requirement.get("change")
+            for requirement in stage_gate.get("requirements", [])
+            if isinstance(requirement, dict)
+            and isinstance(requirement.get("change"), str)
+        }
+        if milestone_changes != requirement_changes:
+            reporter.error(
+                "stage-gate-milestone-closure",
+                gate_path,
+                "milestone changes must exactly match stage gate requirements",
+            )
 
     deferred_list = _as_list(roadmap.get("deferred"), reporter, "deferred")
     for index, deferred in enumerate(deferred_list):
@@ -3067,6 +5934,21 @@ def validate_roadmap(
             "coverage.assignments",
             ", ".join(sorted(extra_assignments)),
         )
+
+    for section_id, capability_id, refinement_path in correction_ref_scopes:
+        assignment = assignments_by_section.get(section_id, {})
+        if assignment.get("classification") != "required":
+            reporter.error(
+                "source-correction-coverage",
+                refinement_path,
+                "source-correction evidence must be classified required",
+            )
+        if capability_id not in assignment.get("capabilities", []):
+            reporter.error(
+                "source-correction-capability-link",
+                refinement_path,
+                "source-correction evidence must link the same capability",
+            )
 
     used_documents = {
         sections[section_id][0]["doc_id"]

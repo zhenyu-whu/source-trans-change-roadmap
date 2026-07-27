@@ -1,5 +1,5 @@
 {
-  "protocol": "anonymous-outline-v1",
+  "protocol": "anonymous-outline-v2",
   "outlines": [
     "<embed at least three validated anonymous outline objects>"
   ],
@@ -16,13 +16,108 @@
     "outline_sha256": "<selected outline digest>",
     "expansion_verified": true
   },
-  "borrow_record": [
+  "outline_compatibility": {
+    "mode": "native-v1.2",
+    "outline_sha256": "<selected outline digest>",
+    "allowed_extensions": [],
+    "dependency_corrections": [],
+    "migration_verified": true
+  },
+  "preserved_legacy_outlines": [],
+  "forward_tests": [
     {
-      "from_candidate": "B",
-      "mechanism": "<local mechanism only>",
-      "evidence": "<why it improves the winner>",
-      "applied_to": "<winner field or change>",
-      "revalidated": true
+      "phase": "historical-comparison",
+      "anonymous_id": "A",
+      "role": "root",
+      "change": "<representative change>",
+      "outline_sha256": "<candidate outline digest>",
+      "expansion_binding": null,
+      "artifacts": [
+        {
+          "kind": "workspace-config",
+          "path": "openspec/config.yaml",
+          "content": "<exact file bytes as UTF-8 text>",
+          "content_sha256": "<SHA-256 of exact content>"
+        },
+        {
+          "kind": "change-config",
+          "path": "openspec/changes/<change>/.openspec.yaml",
+          "content": "<exact file bytes as UTF-8 text>",
+          "content_sha256": "<SHA-256 of exact content>"
+        },
+        {
+          "kind": "proposal",
+          "path": "openspec/changes/<change>/proposal.md",
+          "content": "<exact file bytes as UTF-8 text>",
+          "content_sha256": "<SHA-256 of exact content>"
+        },
+        {
+          "kind": "design",
+          "path": "openspec/changes/<change>/design.md",
+          "content": "<exact file bytes as UTF-8 text>",
+          "content_sha256": "<SHA-256 of exact content>"
+        },
+        {
+          "kind": "tasks",
+          "path": "openspec/changes/<change>/tasks.md",
+          "content": "<exact file bytes as UTF-8 text>",
+          "content_sha256": "<SHA-256 of exact content>"
+        },
+        {
+          "kind": "delta-spec",
+          "path": "openspec/changes/<change>/specs/<capability>/spec.md",
+          "content": "<exact file bytes as UTF-8 text>",
+          "content_sha256": "<SHA-256 of exact content>"
+        },
+        {
+          "kind": "main-spec",
+          "path": "openspec/specs/<existing-capability>/spec.md",
+          "content": "<optional exact live baseline needed for replay>",
+          "content_sha256": "<SHA-256 of exact content>"
+        }
+      ],
+      "artifact_set_sha256": "<digest of every kind/path/content digest>",
+      "validation": {
+        "status": "PASS",
+        "command": [
+          "openspec",
+          "validate",
+          "<change>",
+          "--strict",
+          "--json"
+        ],
+        "artifact_set_sha256": "<same tested artifact-set digest>",
+        "raw_report_json": "<exact OpenSpec 1.6 JSON output>",
+        "raw_report_sha256": "<SHA-256 of exact raw JSON bytes>"
+      },
+      "source_fidelity": {
+        "status": "PASS",
+        "checked_sections": [],
+        "checked_sections_sha256": "<digest of checked section IDs+digests>"
+      },
+      "evidence_sha256": "<digest of the complete entry excluding this field>"
     }
-  ]
+  ],
+  "forward_test_evaluation": {
+    "required_historical_candidates": [
+      "A"
+    ],
+    "results": [
+      {
+        "phase": "historical-comparison",
+        "anonymous_id": "A",
+        "role": "root",
+        "evidence_sha256": "<exact evidence digest>",
+        "strict_status": "PASS",
+        "independent_quality_status": "PASS",
+        "rationale": "<independent quality verdict>",
+        "result_sha256": "<digest excluding this field>"
+      }
+    ],
+    "selected_candidate": "A",
+    "selection_lock": "confirmed",
+    "selection_rationale": "<historical comparison plus revised winner evidence>",
+    "evaluation_sha256": "<digest excluding this field>"
+  },
+  "borrow_record": []
 }

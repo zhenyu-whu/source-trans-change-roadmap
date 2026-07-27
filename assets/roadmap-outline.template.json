@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.2",
   "kind": "openspec-roadmap-outline",
   "anonymous_id": "A",
   "source_set_digest": "<source-index digest>",
@@ -8,6 +8,10 @@
     "schema": "spec-driven"
   },
   "main_specs_mode": "recompute-at-propose",
+  "stage_order": [
+    "p0"
+  ],
+  "stage_gates": [],
   "capabilities": [
     {
       "id": "example-behavior",
@@ -23,13 +27,22 @@
       "order": 1,
       "intent": "Deliver one independently verifiable behavior.",
       "stage": "p0",
+      "forward_test_roles": [
+        "root",
+        "middle",
+        "high-risk"
+      ],
       "depends_on": [],
       "capability_impacts": [
         {
           "capability": "example-behavior",
           "capability_effect": "introduce",
-          "requirement_ops": [
-            "ADDED"
+          "requirement_summaries": [
+            {
+              "op": "ADDED",
+              "summary": "Expose the source-defined observable example.",
+              "summary_sha256": "<canonical change+capability+op+summary digest>"
+            }
           ]
         }
       ],

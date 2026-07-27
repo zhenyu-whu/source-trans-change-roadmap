@@ -12,8 +12,11 @@
 6. Evaluate vetoes before scores.
 7. Select one outline. Do not average incompatible decompositions.
 8. Expand only the winner into the full roadmap and packets.
-9. Preserve anonymous outlines, exact validator reports, evaluation, winner digest, and borrow
-   record. Revalidate after any borrowed local mechanism.
+9. Preserve anonymous outlines, exact validator reports, historical file-grained forward tests,
+   independent verdicts, winner digest, and borrow record. Revalidate after any borrowed local
+   mechanism.
+10. After expanding the winner, repeat root/middle/high-risk against the revised full roadmap and
+    bind the final change, packet, and atomic operation digests.
 
 ## Vetoes
 
@@ -32,6 +35,8 @@ Reject a candidate if any applies:
 - A requirement seed lacks direct source evidence.
 - A four/five-capability change lacks a sizing exception, or any change touches more than five.
 - Representative generated OpenSpec artifacts fail strict validation.
+- A later stage starts without a complete predecessor-milestone gate receipt.
+- Selected summaries/legacy slots do not map bijectively to atomic operations and seeds.
 
 ## Weighted score
 
@@ -66,14 +71,18 @@ Finish with:
 - `required_corrections`
 - `confidence`
 
-If scores are within five points, forward-test one root, one middle, and one high-risk change before
-selection.
+Always preserve historical root/middle/high-risk tests for the provisional winner. If scores are
+within five points, preserve all three for the runner-up too. Historical independent quality may
+PASS or FAIL; retain the exact verdict and rationale. The selected outline must then pass all three
+roles again after revised full-roadmap expansion.
 
 Save the evaluator output as `selection/evaluation.json`; save the selected outline digest and
 borrow record as `selection/winner.json`.
 
 ## Forward-test checks
 
+- The evidence workspace contains `openspec/config.yaml`, the real change `.openspec.yaml`, and
+  file-grained proposal/design/tasks/delta-spec paths.
 - Proposal uses the exact change and capability names.
 - Every touched capability has a delta spec.
 - ADDED/MODIFIED requirements have SHALL/MUST bodies.
@@ -82,3 +91,9 @@ borrow record as `selection/winner.json`.
 - Tasks are ordered, verifiable, and traceable to requirements or design decisions.
 - No packet out-of-scope work appears.
 - `openspec validate <change> --strict --json` passes.
+- Raw OpenSpec JSON is preserved byte-for-byte and binds the tested artifact set.
+- Revised evidence binds final roadmap expansion, change, packet, and every atomic operation.
+
+Record `strict_status` separately from `independent_quality_status`. A historical candidate can
+strict-PASS and quality-FAIL (for example, scope leakage); do not overwrite that fact. Only the
+selected candidate's three revised-expansion quality verdicts are required to PASS.

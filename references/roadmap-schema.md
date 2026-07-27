@@ -1,346 +1,490 @@
-# Canonical roadmap schema 1.1
+# Canonical roadmap schema 1.2
 
 ## Contents
 
-1. Top-level contract
-2. Source discovery and references
-3. Main specs baseline
-4. Capabilities and impacts
-5. Typed dependencies and sizing
-6. Artifact brief
-7. Phase guardrails
-8. Coverage assignments
-9. Outline and selection evidence
-10. Freshness and rendering semantics
+1. Canonical objects and provenance
+2. Capability and change semantics
+3. Ordered stages and outcome gates
+4. Capability impacts and refinement contracts
+5. Dependencies, lifecycle, and sizing
+6. Source contracts and coverage
+7. Native and preserved legacy outlines
+8. Selection and forward-test evidence
+9. Gate-state execution receipts
+10. Rendering and resolver semantics
 
-## Top-level contract
+## Canonical objects and provenance
 
-`roadmap.json` is the editable truth. Generated Markdown is not.
+`roadmap.json` and `source-index.json` are the editable truth. Markdown packets and forward-test
+workspaces are compiled views.
 
-Required fields:
-
-| Field | Meaning |
-| --- | --- |
-| `schema_version` | `"1.1"` |
-| `kind` | `"openspec-change-roadmap"` |
-| `roadmap_id` | Stable kebab-case ID |
-| `title` | Human title |
-| `lens` | Selected lens, disclosed only after blind selection |
-| `planning_profile` | `generic` or `decision-engine` validation profile |
-| `stage_order` | Unique, ordered stage IDs used by changes, milestones, and guardrails |
-| `openspec` | Local CLI version and schema |
-| `main_specs_baseline` | Snapshot or propose-time recomputation protocol |
-| `source_set_digest` | Exact digest from `source-index.json` |
-| `source_authority` | Ranked source precedence |
-| `capabilities` | Durable behavior boundaries |
-| `changes` | Ordered behavior changes |
-| `enablers` | Embedded non-delta prerequisites |
-| `milestones` | Multi-change outcomes |
-| `deferred` | Deliberately postponed scope |
-| `phase_guardrails` | Phase/fixture/permission boundaries |
-| `coverage.assignments` | Exhaustive source-section inventory |
-| `selection_evidence` | Anonymous outlines, validations, evaluation, winner |
-
-Unknown fields are rejected at the roadmap, capability, change, impact, guardrail, coverage, and
-selection boundaries. Put explanatory prose in the documented rationale/notes fields.
-
-## Source discovery and references
-
-`source-index.json` schema 1.1 preserves the original discovery operation in `source_inputs`.
-Descriptors are deterministic `file`, `directory` (`**/*.md`), or project-relative `glob`
-records. The resolver replays them, so an added or deleted Markdown member is source-set drift.
-Sources outside the project root are rejected unless the operator explicitly passes
-`--allow-outside-root`; that opt-in produces non-portable absolute descriptors.
-
-Any normalized non-empty content before the first Markdown heading, including YAML frontmatter,
-is indexed as a synthetic `Document preamble` section and must receive a coverage assignment.
-
-A source reference contains:
+The full roadmap uses:
 
 ```json
 {
-  "doc_id": "doc-...",
-  "section_id": "sec-...",
-  "content_sha256": "<indexed section digest>",
-  "use_for": "specs",
-  "read_class": "must-read",
-  "rationale": "Direct evidence for this behavior."
-}
-```
-
-Allowed `use_for`: `capability`, `proposal`, `specs`, `design`, `tasks`, `enabler`,
-`milestone`, and `deferred`.
-
-Each proposal/spec/design/tasks group has:
-
-```json
-{
-  "source_contract": {
-    "must_read": [],
-    "related_read": [],
-    "negative_and_deferred_read": [],
-    "resolution_notes": [
-      "Resolve product behavior before related technical context."
-    ]
+  "schema_version": "1.2",
+  "kind": "openspec-change-roadmap",
+  "skill_provenance": {
+    "name": "source-trans-change-roadmap",
+    "nested_repo_commit": "<full lowercase 40-character commit>",
+    "skill_tree_sha256": "<64-character digest>",
+    "schema_version": "1.2"
   }
 }
 ```
 
-`must_read` cannot be empty. Related and negative/deferred may be empty only when the reviewed
-source set genuinely has no such section. Bucket and `read_class` must agree.
+The validator resolves the executing nested-repository `HEAD`; a shape-correct but different
+commit fails. `skill_tree_sha256` is recomputed over:
 
-## Main specs baseline
+- `SKILL.md`
+- every regular file below `agents/`
+- every regular file below `assets/`
+- every regular file below `references/`
+- every regular file below `scripts/`
 
-Propose-time recomputation:
+Sort by project-relative POSIX path. For each file, hash
+`relative-path + NUL + binary-sha256(file-bytes) + LF`. VCS state, caches, `.pyc`, `.pyo`, and
+generated output directories are excluded. A commit does not change the digest; changing runtime
+skill bytes does.
+
+Other required full-roadmap fields are:
+
+- kebab-case `roadmap_id`
+- `title`, selected `lens`, and `planning_profile`
+- ordered, unique `stage_order`
+- `stage_gates`
+- local `openspec.version` and `openspec.schema`
+- `main_specs_baseline`
+- exact `source_set_digest` and ranked `source_authority`
+- `capabilities`, `changes`, `enablers`, `milestones`
+- `deferred`, `phase_guardrails`, exhaustive `coverage`
+- complete `selection_evidence`
+
+Unknown fields fail closed at every documented object boundary.
+
+## Capability and change semantics
+
+A capability is a durable behavior boundary that remains meaningful across releases. It is not a
+phase, service, package, data store, framework, or whole-product bucket.
+
+A change is an ordered, reviewable delivery unit with:
+
+- one intent
+- at least one behavior delta under default `spec-driven`
+- explicit in/out scope
+- one independently verifiable finish
+- proposal/specs/design/tasks source contracts
+
+Milestones aggregate change outcomes. Enablers are non-behavioral prerequisites embedded into
+behavior changes. Neither is a substitute for a change.
+
+## Ordered stages and outcome gates
+
+Every populated stage after the first has exactly one gate:
 
 ```json
 {
-  "mode": "recompute-at-propose",
-  "spec_root": "openspec/specs",
-  "on_mismatch": "stop-and-replan",
-  "required_checks": [
-    "capability-spec-existence",
-    "content-sha256",
-    "requirement-headings"
+  "id": "p0-to-p1",
+  "from_stage": "p0",
+  "to_stage": "p1",
+  "after_change": "verify-p0-outcome",
+  "milestone": "p0-complete",
+  "requirements": [
+    {
+      "change": "prepare-p0-data",
+      "gate": "implemented"
+    },
+    {
+      "change": "verify-p0-outcome",
+      "gate": "implemented"
+    }
+  ],
+  "dependency_type": "phase-gate",
+  "gate": "outcome-verified",
+  "rationale": "P1 starts only after the complete P0 milestone is evidenced.",
+  "required_evidence": [
+    "strict-validation"
   ]
 }
 ```
 
-Snapshot mode also requires `captured_at`. Each present `expected_base` must contain a SHA-256.
-Absent bases use `sha256: null`.
+Invariants:
 
-## Capabilities and impacts
+- `from_stage` precedes `to_stage`; it is the preceding populated stage.
+- `requirements` contains every and only change in `from_stage`, with no duplicates.
+- `milestone` exists in `from_stage`.
+- Milestone changes and requirement changes are the same set.
+- `after_change` belongs to `from_stage` and appears in requirements.
+- `required_evidence` is a non-empty set of kebab-case evidence kinds.
+- Every target-stage root directly depends on `after_change` through
+  `phase-gate/outcome-verified`.
+- Every target or later change transitively reaches `after_change`.
+- Non-root changes inherit the gate through their same-stage DAG; extra phase edges fail.
 
-Capability:
+`after_change` is the direct dependency anchor. It does not prove the milestone by itself. The
+resolver requires current attestations for all `requirements`.
+
+## Capability impacts and refinement contracts
+
+Keep capability lifecycle separate from requirement operations:
+
+- `capability_effect`: `introduce`, `evolve`, `retire`
+- operation: `ADDED`, `MODIFIED`, `REMOVED`, `RENAMED`
+
+Native outline impact:
 
 ```json
 {
-  "id": "decision-flow-authoring",
-  "title": "Decision flow authoring",
-  "purpose": "Create and maintain a validated decision-flow draft.",
-  "lifecycle": "new",
-  "introduced_by": "build-core-decision-flow",
-  "includes": ["Draft graph editing"],
-  "excludes": ["Runtime publication"],
-  "source_refs": []
+  "capability": "example-behavior",
+  "capability_effect": "introduce",
+  "requirement_summaries": [
+    {
+      "op": "ADDED",
+      "summary": "Expose the source-defined outcome.",
+      "summary_sha256": "<digest>"
+    }
+  ]
 }
 ```
 
-Change impact:
+`summary_sha256` is canonical SHA-256 of:
 
 ```json
 {
-  "capability": "decision-flow-authoring",
+  "change": "<change>",
+  "capability": "<capability>",
+  "op": "<operation>",
+  "summary": "<exact summary>"
+}
+```
+
+Full impact:
+
+```json
+{
+  "capability": "example-behavior",
   "capability_effect": "introduce",
+  "requirement_summaries": [],
   "requirement_ops": [
     {
       "op": "ADDED",
-      "requirement": "Persist a valid draft"
-    },
+      "requirement": "Expose the example"
+    }
+  ],
+  "requirement_refinements": [
     {
-      "op": "RENAMED",
-      "from": "Old requirement",
-      "to": "New requirement",
-      "migration_constraint": "Preserve old-name compatibility during migration."
+      "outline_sha256": "<selected outline digest>",
+      "summary_sha256": "<native summary or legacy slot digest>",
+      "operation_sha256": "<operation digest>",
+      "seed_sha256": "<seed digest or null for REMOVED>",
+      "kind": "exact",
+      "rationale": "One selected obligation maps to one atomic operation.",
+      "source_refs": [],
+      "qa_disposition": null
     }
   ],
   "expected_base": {
     "state": "absent",
-    "spec_path": "openspec/specs/decision-flow-authoring/spec.md",
+    "spec_path": "openspec/specs/example-behavior/spec.md",
     "sha256": null
   }
 }
 ```
 
-Keep `capability_effect` (`introduce`, `evolve`, `retire`) separate from requirement operations
-(`ADDED`, `MODIFIED`, `REMOVED`, `RENAMED`).
+Operation and seed digests bind exact change, capability, and object payload. Every operation maps
+once. Every native summary or preserved legacy slot maps at least once.
 
-Each ADDED/MODIFIED target and each RENAMED `to` target has exactly one same-name requirement seed.
-RENAMED also requires a non-empty migration constraint. REMOVED has no replacement seed. A
-`retire` impact contains only REMOVED operations and its specs brief has no seeds.
+Refinement kinds:
 
-Operation identity is exclusive per capability impact: no two operations may consume or produce
-the same requirement name, and a produced target cannot also be another operation's consumed
-base. MODIFIED may consume and reproduce its own identity. Rename source/target equality,
-duplicate rename sources, and target collisions are invalid.
+- `exact`: exactly one operation uses the source.
+- `split`: at least two same-operation-type atomic operations use the source.
+- `source-correction`: the operation remains in the same change/capability/op domain, but direct
+  Must Read refs and a non-empty QA disposition justify a source correction.
 
-## Typed dependencies and sizing
+Source-correction sections must be `required` coverage linked to that capability.
+
+Every non-removal operation has one same-name seed and the refinement stores its exact digest.
+REMOVED has no seed. Leading/trailing whitespace in any requirement identity fails before matching.
+
+For preserved outline v1, there is no summary prose to invent. The source slot digest binds:
 
 ```json
 {
-  "change": "prepare-core-decision-resources",
-  "type": "implementation",
-  "gate": "implemented",
-  "rationale": "The editor selects prepared fixtures."
+  "outline_sha256": "<legacy outline digest>",
+  "change": "<change>",
+  "capability": "<capability>",
+  "op_index": 0,
+  "op": "ADDED"
 }
 ```
 
-Only the six documented dependency types are allowed. Use direct edges only. A later capability
-touch requires a direct `behavior-baseline` edge at `specs-synced` or `archived`.
+## Dependencies, lifecycle, and sizing
 
-A four- or five-capability change adds:
+Dependency:
 
 ```json
 {
-  "sizing_exception": {
-    "rationale": "The impacts form one atomic externally verifiable outcome.",
-    "validation_strategy": [
-      "Forward-test every capability delta.",
-      "Run strict OpenSpec validation."
-    ]
+  "change": "prepare-fixtures",
+  "type": "implementation",
+  "gate": "implemented",
+  "rationale": "The target behavior consumes prepared fixtures."
+}
+```
+
+Allowed types:
+
+- `behavior-baseline`
+- `implementation`
+- `delivery`
+- `data-migration`
+- `decision`
+- `test-fixture`
+- `phase-gate`
+
+Allowed ordinary gates are `artifacts-complete`, `implemented`, `specs-synced`, and `archived`.
+`outcome-verified` is reserved for `phase-gate`.
+
+For each capability history, a later touch has one direct edge to the immediately preceding touch.
+That edge is `behavior-baseline` at `specs-synced` or `archived`. It remains direct even when
+another path reaches the predecessor. No other behavior-baseline edge receives that exception.
+Only validated target-stage root phase edges receive the phase exception. All ordinary transitive
+edges fail.
+
+One to three capabilities per change is normal. Four/five requires `sizing_exception`. More than
+five fails.
+
+More than ten atomic non-removal seeds is not automatically a split. Preserve a coherent selected
+change only with:
+
+```json
+{
+  "atomic_fanout_exception": {
+    "operation_count": 14,
+    "validation_role": "root",
+    "rationale": "The selected atomic plan intentionally fans out.",
+    "disposition": "Keep one change and require revised root evidence."
   }
 }
 ```
 
-More than five impacts is invalid.
+The count must be exact and the change must be the root revised-test representative.
 
-## Artifact brief
+## Source contracts and coverage
 
-Every touched capability has exactly one specs brief:
+`source-index.json` schema 1.1 preserves deterministic file/directory/glob discovery. The resolver
+replays discovery, membership, whole-file, section, heading/anchor, and digest identity.
 
-```json
-{
-  "capability": "decision-flow-authoring",
-  "source_contract": {
-    "must_read": [],
-    "related_read": [],
-    "negative_and_deferred_read": [],
-    "resolution_notes": []
-  },
-  "requirement_seeds": [
-    {
-      "name": "Persist a decision-flow draft",
-      "behavior": "The system persists a valid draft without publishing it.",
-      "scenario_obligations": [
-        "A valid save succeeds",
-        "An invalid reference is rejected"
-      ],
-      "source_refs": [
-        {
-          "doc_id": "doc-...",
-          "section_id": "sec-...",
-          "content_sha256": "<digest>",
-          "use_for": "specs",
-          "read_class": "must-read",
-          "rationale": "Direct seed evidence."
-        }
-      ]
-    }
-  ]
-}
-```
+Every proposal/spec/design/tasks source contract contains:
 
-Every non-removal seed must have direct references. The specs-level source contract cannot replace
-them. Seeds and operations are checked in both directions; an unmatched operation or seed is
-invalid.
+- `must_read`
+- `related_read`
+- `negative_and_deferred_read`
+- `resolution_notes`
 
-## Phase guardrails
-
-```json
-{
-  "id": "p0-list-fixture-boundary",
-  "current_stage": "p0",
-  "allowed": ["Bootstrap deterministic list fixtures"],
-  "deferred_stage": "p1",
-  "deferred": ["Interactive list maintenance"],
-  "high_risk_permissions": [
-    "List mutation requires the P1 high-risk permission boundary"
-  ],
-  "fixture_policy": {
-    "resource": "list",
-    "mode": "bootstrap-only",
-    "interactive_maintenance": false
-  },
-  "permission_boundary": {
-    "stage": "p1",
-    "protected_operations": [
-      "list-mutation",
-      "credential-management",
-      "high-risk-switches"
-    ]
-  },
-  "source_refs": []
-}
-```
-
-Both stages must exist in `stage_order`, and the deferred stage must occur strictly later. The
-`decision-engine` profile requires the structured `p0-list-fixture-boundary` shown above. Use
-`negative-and-deferred-read` references with `use_for: deferred`.
-
-## Coverage assignments
+Every seed also has direct Must Read refs. A source reference binds document, section, content
+digest, use, read class, and rationale.
+Source-correction refinement refs use `use_for: refinement`.
 
 Classify every indexed section exactly once:
 
-```json
-{
-  "section_id": "sec-...",
-  "classification": "required",
-  "capabilities": ["decision-flow-authoring"],
-  "rationale": "Directly governs an in-scope behavior."
-}
-```
+- `required` ↔ only Must Read provenance and at least one in-scope capability
+- `related` ↔ only Related Read provenance
+- `deferred` ↔ only Negative and Deferred Read provenance
+- `unassigned` ↔ no validated provenance or capability link
 
-Allowed classifications: `required`, `related`, `deferred`, `unassigned`.
+This is a reviewed assignment, never keyword classification.
 
-- Required must link to an in-scope capability and have exactly Must Read provenance.
-- Related must have exactly Related Read provenance.
-- Deferred must have exactly Negative and Deferred Read provenance.
-- Unassigned must have no capability link and no validated roadmap provenance.
+## Native and preserved legacy outlines
 
-Only references that pass field, document, section, digest, `use_for`, and `read_class` validation
-enter the provenance registry. Arbitrary metadata cannot satisfy coverage. The exhaustive
-inventory is a human assignment gate, not keyword-based semantic classification.
-Capability, enabler, and milestone `source_refs` may carry any valid read class so supporting
-objects can own related context; deferred references remain class-fixed and coverage must still
-match the exact provenance class.
+New runs create outline schema 1.2 with:
 
-## Outline and selection evidence
+- `stage_order` and `stage_gates`
+- exactly one root, middle, and high-risk representative across changes
+- content-addressed `requirement_summaries`
+- typed dependency DAG
+- exact evidence section IDs
+- exhaustive four-way coverage summary
 
-Generate compact `openspec-roadmap-outline` objects before full roadmaps. An outline contains:
-
-- Anonymous ID; no lens, author, worker, or prompt.
-- Capability boundaries and lifecycle.
-- Change DAG with typed direct dependencies and impact/operation summaries.
-- Evidence section IDs.
-- Exhaustive four-way coverage summary and capability links.
-
-The selected full roadmap embeds:
+Selection schema 1.2 may embed an unchanged legacy outline schema 1.0. Every legacy outline also
+requires:
 
 ```json
 {
-  "selection_evidence": {
-    "protocol": "anonymous-outline-v1",
-    "outlines": [],
-    "validations": [],
-    "evaluation": {},
-    "winner": {
-      "anonymous_id": "A",
-      "outline_sha256": "<digest>",
-      "expansion_verified": true
-    },
-    "borrow_record": []
-  }
+  "anonymous_id": "A",
+  "outline_sha256": "<canonical JSON digest>",
+  "encoding": "utf-8",
+  "bytes_base64": "<exact original JSON bytes>",
+  "bytes_sha256": "<digest of exact original bytes>"
 }
 ```
 
-Preserve at least three valid outlines. Each validation report and digest must match the
-deterministic validator. The evaluation covers every outline exactly once and selects a
-non-vetoed candidate that also exists in the preserved outlines. The winner must identify that
-same candidate, use a lowercase 64-character digest, and equal the full roadmap's
-capability/DAG/coverage projection after sorting order-insensitive capability, change, evidence,
-coverage, and link collections; its digest still binds the preserved outline's exact array order.
-Every borrowed mechanism records source candidate, evidence, application, and successful
-revalidation.
+The decoded bytes must parse to the embedded outline exactly. Renderer writes those original bytes,
+not reformatted JSON.
 
-## Freshness and rendering semantics
+Winner compatibility:
 
-`resolve_packet.py` replays original discovery descriptors, reindexes all current members, and
-verifies membership, whole-file, source-set, section, heading/anchor, and digest identity. It also
-checks live main specs and requirement-operation preconditions. Any mismatch exits non-zero.
-Explicit historical alias warnings remain non-blocking.
+```json
+{
+  "mode": "preserved-legacy-v1",
+  "outline_sha256": "<winner digest>",
+  "allowed_extensions": [
+    "forward-test-evidence",
+    "qa-approved-dependency-corrections",
+    "requirement-refinements",
+    "skill-provenance",
+    "stage-gates"
+  ],
+  "dependency_corrections": [],
+  "migration_verified": true
+}
+```
 
-`render-manifest.json.generated_files` records every renderer-owned payload path and digest (the
-manifest does not self-hash). On the next render, a stale file is removed only when the prior
-manifest owned it, its current digest still matches, every parent is a real directory, and the
-leaf is the same regular file opened without following symlinks. Symlinks, user-created files, and
-edited files are preserved.
+Native mode uses `native-v1.2`, no extensions, and no corrections.
+
+For legacy mode, the validator computes the exact dependency diff between the preserved winner and
+full DAG, including phase-gate additions. Every diff has exactly one record:
+
+```json
+{
+  "change": "start-p1-work",
+  "action": "add",
+  "old_edge": null,
+  "new_edge": {
+    "change": "verify-p0-outcome",
+    "type": "phase-gate",
+    "gate": "outcome-verified",
+    "rationale": "P1 starts after the complete P0 milestone."
+  },
+  "rationale": "Apply the reviewed phase correction without rewriting legacy bytes.",
+  "disposition": "Accepted by independent DAG review.",
+  "delta_sha256": "<digest excluding this field>"
+}
+```
+
+Actions are `add`, `remove`, and `replace`. Missing, forged, duplicate, or digest-drifted deltas
+fail.
+
+## Selection and forward-test evidence
+
+`selection_evidence.protocol` is `anonymous-outline-v2`. Preserve at least three outlines, exact
+strict reports, blinded scores, winner, compatibility, forward evidence/evaluation, and borrow
+record.
+
+Historical evidence is required for the selected candidate. When the top-two non-vetoed weighted
+score gap is below five, it is required for both. Each candidate has root, middle, and high-risk
+entries.
+
+Revised evidence is always required for the final selected candidate in all three roles.
+
+Entry key is `(phase, anonymous_id, role)` where phase is:
+
+- `historical-comparison`
+- `revised-expansion`
+
+Each entry preserves file-grained artifacts:
+
+- exactly one `workspace-config` at `openspec/config.yaml`
+- exactly one `change-config` at `openspec/changes/<change>/.openspec.yaml`
+- exactly one proposal, design, and tasks file at their real paths
+- at least one `delta-spec`, preserving every capability path
+- zero or more `main-spec` files at `openspec/specs/<capability>/spec.md` when validation requires
+  an existing baseline
+
+Each artifact stores exact UTF-8 content and its SHA-256. `artifact_set_sha256` binds every
+kind/path/content digest. Renderer materializes them below one evidence workspace so the recorded
+command is directly replayable.
+
+Validation stores:
+
+```json
+{
+  "status": "PASS",
+  "command": [
+    "openspec",
+    "validate",
+    "<change>",
+    "--strict",
+    "--json"
+  ],
+  "artifact_set_sha256": "<tested set>",
+  "raw_report_json": "<exact CLI output>",
+  "raw_report_sha256": "<exact-byte digest>"
+}
+```
+
+The OpenSpec 1.6 raw report must have exactly one target item with `valid: true` and `issues: []`.
+`summary.totals` must report one item, one passed, and zero failed. `durationMs` is not semantic.
+
+Historical `expansion_binding` is null. Revised binding contains:
+
+- `roadmap_expansion_sha256`
+- exact full `change_sha256`
+- canonical `packet_sha256`
+- sorted atomic `operation_sha256s`
+
+This binds revised tests to the final roadmap without a circular digest over evidence itself.
+
+`forward_test_evaluation.results` binds every required evidence digest and separately records:
+
+- `strict_status` (always `PASS` for preserved validation)
+- `independent_quality_status` (`PASS` or `FAIL`)
+- rationale
+- content-addressed result digest
+
+Historical A or B may truthfully quality-FAIL; do not rewrite known gaps. The selected candidate's
+three revised-expansion roles must all quality-PASS. `selection_lock: confirmed` and the evaluation
+digest bind the final decision.
+
+`winner.expansion_verified: true` is legal only when winner digest, projection, compatibility,
+legacy bytes, refinement bijection, historical evidence, revised evidence, and independent lock
+all validate.
+
+## Gate-state execution receipts
+
+For every applicable stage gate, pass one `--gate-state` file based on
+`assets/gate-state.template.json`.
+
+The state binds:
+
+- full canonical roadmap digest
+- source-set digest
+- stage gate, milestone, anchor, and outcome gate
+- digest of exact gate requirements
+- exactly one attestation per required change
+- the declared completion gate for each change
+- every required evidence kind
+- current project-relative evidence file bytes
+
+Each attestation and the complete state has its own digest. The resolver recomputes all bindings
+and reads each current evidence file. Missing state, stale roadmap, missing attestation, wrong
+completion level, evidence kind mismatch, or evidence byte drift returns
+`phase_gate_precondition_failure`.
+
+First-stage changes need no gate state. A later change needs every gate whose target stage is not
+later than its own stage.
+
+## Rendering and resolver semantics
+
+Renderer output includes roadmap/coverage Markdown, per-change packets, preserved outlines and
+reports, replayable forward-test workspaces, winner record, and schema 1.2 manifest.
+
+The manifest contains:
+
+- canonical roadmap digest
+- full skill provenance
+- content digest for every stage gate
+- packet and selection records
+- every owned generated path/digest
+
+Stale generated files are deleted only when the previous manifest owned the same unchanged regular
+file below real, non-symlink parents.
+
+The resolver first validates the canonical roadmap and executing skill provenance. It then:
+
+1. recomputes applicable stage-gate receipts;
+2. checks live main-spec state and requirement identities;
+3. replays source discovery and freshness;
+4. resolves exact source excerpts;
+5. emits stage-gate and summary/slot → operation → seed chains.
+
+Any non-zero exit blocks `openspec-propose`.

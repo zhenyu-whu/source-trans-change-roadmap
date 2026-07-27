@@ -1,6 +1,12 @@
 {
-  "schema_version": "1.1",
+  "schema_version": "1.2",
   "kind": "openspec-change-roadmap",
+  "skill_provenance": {
+    "name": "source-trans-change-roadmap",
+    "nested_repo_commit": "<full 40-character nested repository commit>",
+    "skill_tree_sha256": "<deterministic runtime skill tree digest>",
+    "schema_version": "1.2"
+  },
   "roadmap_id": "example-roadmap",
   "title": "Example roadmap",
   "lens": "vertical-slice",
@@ -10,6 +16,7 @@
     "p1",
     "post-mvp"
   ],
+  "stage_gates": [],
   "openspec": {
     "version": "1.6.0",
     "schema": "spec-driven"
@@ -57,15 +64,39 @@
       "title": "Add example behavior",
       "intent": "Deliver one independently verifiable behavior.",
       "stage": "p0",
+      "forward_test_roles": [
+        "root",
+        "middle",
+        "high-risk"
+      ],
       "depends_on": [],
       "capability_impacts": [
         {
           "capability": "example-behavior",
           "capability_effect": "introduce",
+          "requirement_summaries": [
+            {
+              "op": "ADDED",
+              "summary": "Expose the source-defined observable example.",
+              "summary_sha256": "<change+capability+op+summary digest>"
+            }
+          ],
           "requirement_ops": [
             {
               "op": "ADDED",
               "requirement": "Expose the example"
+            }
+          ],
+          "requirement_refinements": [
+            {
+              "outline_sha256": "<winner outline digest>",
+              "summary_sha256": "<matching compact summary digest>",
+              "operation_sha256": "<same-domain operation digest>",
+              "seed_sha256": "<same-domain seed digest>",
+              "kind": "exact",
+              "rationale": "The summary maps to one atomic behavior.",
+              "source_refs": [],
+              "qa_disposition": null
             }
           ],
           "expected_base": {
@@ -208,11 +239,15 @@
     ]
   },
   "selection_evidence": {
-    "protocol": "anonymous-outline-v1",
+    "protocol": "anonymous-outline-v2",
     "outlines": [],
     "validations": [],
     "evaluation": {},
     "winner": {},
+    "outline_compatibility": {},
+    "preserved_legacy_outlines": [],
+    "forward_tests": [],
+    "forward_test_evaluation": {},
     "borrow_record": []
   }
 }

@@ -8,9 +8,10 @@
 4. Milestone and enabler
 5. Main-spec baseline and lifecycle
 6. Typed direct dependencies
-7. Source-reading and coverage gates
-8. Phase-sensitive fixtures and permissions
-9. Spec-writing boundary
+7. Stage outcome gates
+8. Source-reading and coverage gates
+9. Phase-sensitive fixtures and permissions
+10. Spec-writing boundary
 
 ## Capability
 
@@ -51,6 +52,12 @@ Within one capability impact, each requirement identity belongs to one operation
 MODIFIED as consuming and producing the same identity, REMOVED and RENAMED.from as consuming a
 base identity, and ADDED and RENAMED.to as producing a target identity. Reject collisions across
 operations, repeated rename sources or targets, and `RENAMED.from == RENAMED.to`.
+Reject leading/trailing whitespace before identity matching.
+
+Native compact outlines preserve content-addressed requirement summaries. Full roadmaps map every
+summary to same-change, same-capability, same-operation-type atomic operations, and every operation
+to its exact seed digest. A preserved legacy outline maps its operation index/type slot instead;
+never invent summary prose and claim it was in the legacy outline.
 
 ## Change sizing
 
@@ -65,6 +72,10 @@ A change is a temporal, reviewable delivery unit with:
 One to three affected capabilities is the normal range. Four or five require
 `sizing_exception.rationale` and a concrete `validation_strategy`, including forward-testing.
 More than five is invalid. A sizing exception does not excuse unrelated intents.
+
+More than ten atomic seeds requires an exact-count `atomic_fanout_exception`, makes that change the
+revised root forward-test representative, and requires independent revised evidence. Do not split
+a coherent selected change only to suppress guidance.
 
 Do not create default `spec-driven` changes solely for repository scaffolding, CI, schema
 migrations, libraries, or runtime plumbing. Embed those as enablers in a behavior change.
@@ -114,13 +125,30 @@ Allowed types:
 - `data-migration`
 - `decision`
 - `test-fixture`
+- `phase-gate`
 
-Allowed gates are `artifacts-complete`, `implemented`, `specs-synced`, and `archived`.
+Allowed ordinary gates are `artifacts-complete`, `implemented`, `specs-synced`, and `archived`.
+`outcome-verified` is reserved for `phase-gate`.
 A `behavior-baseline` edge requires `specs-synced` or `archived`.
 
 List only direct prerequisites. If A depends on B and B depends on C, do not also add A → C
 unless it is independently necessary; the validator rejects redundant transitive edges.
 Dependencies live in `roadmap.json`, never invented `.openspec.yaml` fields.
+
+The transitive-edge exception is narrow: only a computed immediate capability last-touch
+behavior-baseline edge and a validated target-stage-root phase edge may remain direct. Labeling an
+arbitrary edge with either type does not grant the exception.
+
+## Stage outcome gates
+
+Every populated stage after the first has one gate from the preceding populated stage. Its
+requirements and linked milestone both contain every and only change in the predecessor stage.
+`after_change` is the direct DAG anchor, not proof that the whole milestone completed.
+
+Each target-stage root directly depends on the anchor through `phase-gate/outcome-verified`.
+Non-roots inherit it. Before resolving any target/later change, provide a current gate-state receipt
+with one attestation per requirement and content-addressed evidence files for every declared kind.
+Missing or drifted evidence blocks propose.
 
 ## Source-reading and coverage gates
 
@@ -174,4 +202,4 @@ Send services, modules, tables, libraries, queues, protocols, deployment, migrat
 to design/tasks.
 
 Every ADDED/MODIFIED requirement needs a SHALL or MUST body and at least one level-4
-`#### Scenario:`. More than ten requirement seeds remains a split warning.
+`#### Scenario:`.
