@@ -176,6 +176,13 @@ def _requirement_blocks(lines: List[str]) -> Tuple[List[Dict[str, Any]], List[st
                     )
                     if block_outside[line_index]
                 ).strip(),
+                "_unfenced_body_lines": [
+                    line
+                    for line_index, line in enumerate(
+                        block_lines[:body_end]
+                    )
+                    if block_outside[line_index]
+                ],
                 "scenarios": scenarios,
                 "raw": normalize_markdown_block(
                     "\n".join(lines[start:end])
@@ -224,6 +231,7 @@ def parse_delta_spec(content: str) -> Dict[str, Any]:
             blocks, block_errors = _requirement_blocks(body_lines)
             for block in blocks:
                 block.pop("_unfenced_body", None)
+                block.pop("_unfenced_body_lines", None)
             result[operation].extend(blocks)
             result["errors"].extend(block_errors)
         elif operation == "REMOVED":
@@ -233,15 +241,32 @@ def parse_delta_spec(content: str) -> Dict[str, Any]:
                     "REMOVED must use Requirement blocks with Reason/Migration"
                 )
             for block in blocks:
-                reason_matches = re.findall(
-                    r"(?mi)^\s*\*\*Reason\*\*:\s*(\S.*?)\s*$",
-                    block["_unfenced_body"],
-                )
-                migration_matches = re.findall(
-                    r"(?mi)^\s*\*\*Migration\*\*:\s*(\S.*?)\s*$",
-                    block["_unfenced_body"],
-                )
+                reason_matches = [
+                    match.group(1)
+                    for line in block["_unfenced_body_lines"]
+                    for match in [
+                        re.fullmatch(
+                            r"\*\*Reason\*\*:[ \t]*(\S.*?)"
+                            r"[ \t]*",
+                            line,
+                        )
+                    ]
+                    if match is not None
+                ]
+                migration_matches = [
+                    match.group(1)
+                    for line in block["_unfenced_body_lines"]
+                    for match in [
+                        re.fullmatch(
+                            r"\*\*Migration\*\*:[ \t]*(\S.*?)"
+                            r"[ \t]*",
+                            line,
+                        )
+                    ]
+                    if match is not None
+                ]
                 block.pop("_unfenced_body", None)
+                block.pop("_unfenced_body_lines", None)
                 block["reason"] = (
                     reason_matches[0] if len(reason_matches) == 1 else ""
                 )
@@ -348,6 +373,8 @@ def parse_main_spec(content: str) -> Dict[str, Any]:
                 "raw": normalize_markdown_block(
                     "\n".join(lines[start:end])
                 ),
+                "start_line": start,
+                "end_line": end,
             }
         )
     purpose_sections = [
@@ -363,13 +390,50 @@ def parse_main_spec(content: str) -> Dict[str, Any]:
     if len(requirement_sections) != 1:
         errors.append("main spec must contain exactly one Requirements section")
     requirement_lines = (
-        requirement_sections[0]["body"].split("\n")
+        lines[
+            requirement_sections[0]["start_line"] + 1 :
+            requirement_sections[0]["end_line"]
+        ]
         if requirement_sections
         else []
     )
     blocks, block_errors = _requirement_blocks(requirement_lines)
+    requirement_spans: List[Dict[str, Any]] = []
+    if requirement_sections:
+        requirement_section = requirement_sections[0]
+        requirement_outside = _outside_fence_mask(requirement_lines)
+        requirement_positions = [
+            index
+            for index, line in enumerate(requirement_lines)
+            if requirement_outside[index]
+            and _REQUIREMENT_RE.match(line)
+        ]
+        for position_index, start in enumerate(requirement_positions):
+            end = (
+                requirement_positions[position_index + 1]
+                if position_index + 1 < len(requirement_positions)
+                else len(requirement_lines)
+            )
+            match = _REQUIREMENT_RE.match(requirement_lines[start])
+            assert match is not None
+            requirement_spans.append(
+                {
+                    "name": match.group(1).strip(),
+                    "start_line": (
+                        requirement_section["start_line"]
+                        + 1
+                        + start
+                    ),
+                    "end_line": (
+                        requirement_section["start_line"]
+                        + 1
+                        + end
+                    ),
+                }
+            )
     for block in blocks:
         block.pop("_unfenced_body", None)
+        block.pop("_unfenced_body_lines", None)
     errors.extend(block_errors)
     names = [block["name"] for block in blocks]
     if len(names) != len(set(names)):
@@ -386,6 +450,17 @@ def parse_main_spec(content: str) -> Dict[str, Any]:
         "purpose": purpose,
         "requirements": blocks,
         "sections": sections,
+        "spans": {
+            "sections": [
+                {
+                    "title": section["title"],
+                    "start_line": section["start_line"],
+                    "end_line": section["end_line"],
+                }
+                for section in sections
+            ],
+            "requirements": requirement_spans,
+        },
         "errors": errors,
     }
 

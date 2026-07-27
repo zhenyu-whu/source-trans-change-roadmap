@@ -17,10 +17,14 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - For every touched existing capability, embed one complete content-addressed main-spec
   before-image; infer an empty ordered baseline for new capabilities. All-new roadmaps may omit
   snapshots.
-- Under OpenSpec 1.6.x, reject every `retire` impact and every evolve fold that removes the last
+- Require canonical SemVer for `openspec.version`. Under OpenSpec 1.6.x, including prerelease and
+  build forms, reject every `retire` impact and every evolve fold that removes the last
   requirement. Partial removal is `evolve`; never simulate retirement with manual spec deletion.
 - Model only behavior changes under default `spec-driven`; embed no-delta work as enablers.
 - Use typed direct dependencies. Reject cycles and redundant transitive edges.
+- Resolve dependency authority by lifecycle: behavior baselines and artifact-complete decisions
+  block propose until byte-bound artifacts are authoritative; `implemented` is always an
+  externally verified apply-time precondition and is never self-certified by the packet.
 - Require a direct `behavior-baseline` edge at `specs-synced` or `archived` before a later change
   touches a capability.
 - Model delivery-stage transitions with `phase-gate` / `outcome-verified` edges. A later stage is
@@ -34,6 +38,9 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - Never invent dependency fields in `.openspec.yaml`.
 - Continue past explicit historical alias warnings.
 - Stop on source or main-spec drift.
+- Bind source excerpts to stable bytes and live main specs by their complete document envelope,
+  not only requirement blocks. Recheck every pinned authority at the terminal fence; check target
+  non-archive state last.
 - Replay original file/directory/glob discovery; added or removed members are drift.
 - Count only fully validated references as coverage provenance; a section cannot cross read classes.
 - Require ordered stages and a structured fixture/permission boundary for decision-engine plans.
@@ -256,6 +263,14 @@ For each dependency:
 - Choose one allowed type and gate.
 - Keep only direct edges.
 - Preserve the last-touch behavior-baseline hard gate.
+- Treat behavior-baseline `specs-synced`/`archived` and non-behavior `artifacts-complete` as
+  propose-time. Archived authority preserves non-empty config/proposal/design/tasks and exact
+  delta closure from one pinned tree; artifact-complete may use an equally closed active tree plus
+  pinned strict CLI validation.
+- Treat every `implemented` edge as apply-time. Surface it as an unresolved apply blocker in the
+  packet/tasks and set `apply_eligible: false`; do not block proposal generation or manufacture
+  implementation evidence.
+- Reject non-behavior `specs-synced`/`archived` edges.
 
 For each change:
 
@@ -365,7 +380,11 @@ python3 scripts/resolve_packet.py \
 Stop on any non-zero exit. The resolver replays original discovery and rejects added/deleted
 Markdown members before resolving excerpts. Every ordinary propose, including a first-stage
 change, rejects a target that already has a canonical dated archive; only the explicitly
-non-propose forward-test bootstrap mode skips that real target-state check. For a stage-gated
+non-propose forward-test bootstrap mode skips that real target-state check. It strictly validates
+all live specs even when no stage gate applies. Source excerpts come from the stable bytes used for
+freshness and carry their own digest. Main-spec checks preserve the complete fence-aware document
+envelope: title, Purpose, H2 order, non-Requirements sections, Requirements interstitials, and
+exact requirement order/body. For a stage-gated
 change, it rejects duplicate or
 unexpected gate states and proves the complete predecessor milestone from authoritative state:
 each requirement gate is exactly `archived`, the active change is absent, exactly one real dated
@@ -388,6 +407,9 @@ evidence envelope and exact 40/64-hex revision bound by receipt, evidence, verif
 verifier JSON output. A missing or relative trust-policy path fails closed. Self-attestation and
 `strict-validation` as a supplemental evidence kind are rejected. Missing, stale, incomplete, or
 drifted gate state blocks propose.
+Before success, repeat authority and byte-revision checks. The target archive precondition is the
+final filesystem check, after strict, ordinary, phase, archive, main-spec, and source terminal
+checks.
 Re-index/replan rather than searching for similar prose.
 
 Read resolved material in proposal → specs → design → tasks order, including all three read classes,

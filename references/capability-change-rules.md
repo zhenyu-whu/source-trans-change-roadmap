@@ -2,16 +2,41 @@
 
 ## Contents
 
-1. Capability
-2. Capability impact and requirement operation
-3. Change sizing
-4. Milestone and enabler
-5. Main-spec baseline and lifecycle
-6. Typed direct dependencies
-7. Stage outcome gates
-8. Source-reading and coverage gates
-9. Phase-sensitive fixtures and permissions
-10. Spec-writing boundary
+1. OpenSpec 1.6 research basis
+2. Capability
+3. Capability impact and requirement operation
+4. Change sizing
+5. Milestone and enabler
+6. Main-spec baseline and lifecycle
+7. Typed direct dependencies
+8. Stage outcome gates
+9. Source-reading and coverage gates
+10. Phase-sensitive fixtures and permissions
+11. Spec-writing boundary
+
+## OpenSpec 1.6 research basis
+
+This skill derives its semantics from fixed OpenSpec `v1.6.0` sources, not a moving branch:
+
+- [Concepts](https://github.com/Fission-AI/OpenSpec/blob/v1.6.0/docs/concepts.md) defines specs as
+  the current behavior source of truth, changes as self-contained proposed modifications, delta
+  specs as the brownfield edit model, and archive as the merge/preservation boundary.
+- [The built-in spec-driven schema](https://github.com/Fission-AI/OpenSpec/blob/v1.6.0/schemas/spec-driven/schema.yaml)
+  defines the artifact dependency graph. Schema dependencies are creation enablers, not delivery
+  outcome claims.
+- [Writing Good Specs](https://github.com/Fission-AI/OpenSpec/blob/v1.6.0/docs/writing-specs.md)
+  requires observable behavior, testable scenarios, correct delta operations, and one focused
+  intent per change.
+- [Workflows](https://github.com/Fission-AI/OpenSpec/blob/v1.6.0/docs/workflows.md) treats actions as
+  fluid and supports parallel focused changes; verify reviews implementation against artifacts.
+- [Reviewing a Change](https://github.com/Fission-AI/OpenSpec/blob/v1.6.0/docs/reviewing-changes.md)
+  reviews proposal, delta specs, and tasks in causal order and checks task-to-requirement trace.
+
+Therefore a capability is the durable behavior/spec boundary, while a change is a small temporal
+delivery unit. The roadmap DAG orders focused changes; the OpenSpec schema orders artifacts inside
+one change. Stage outcome gates are this roadmap's explicit safety overlay, not a redefinition of
+OpenSpec's fluid artifact workflow. Handoffs preserve exact source and live-spec context so
+`/opsx:propose` need not reconstruct authority from summaries.
 
 ## Capability
 
@@ -165,6 +190,26 @@ Allowed ordinary gates are `artifacts-complete`, `implemented`, `specs-synced`, 
 `outcome-verified` is reserved for `phase-gate`.
 A `behavior-baseline` edge requires `specs-synced` or `archived`.
 
+Authority scope is part of the dependency contract:
+
+- `behavior-baseline` at `specs-synced` or `archived` is propose-time. Because a bare sync claim is
+  not an external trust root, this resolver requires the stronger unique real archive/no-active-
+  twin proof for either gate, then cumulatively verifies the exact live main-spec result.
+- A non-behavior edge at `artifacts-complete` is propose-time. A content-pinned active tree is
+  accepted only when `.openspec.yaml`, proposal, design, tasks, and exact roadmap delta closure are
+  non-empty/closed, the schema binding is exact, and pinned
+  `openspec validate <change> --strict --json` passes. A complete archive is stronger authority.
+- Every `implemented` edge is apply-time, regardless of dependency type. Proposal resolution
+  emits an `UNVERIFIED` task/apply precondition and `apply_eligible: false`; it never self-certifies
+  execution.
+- Non-behavior `specs-synced`/`archived` edges are invalid. Use behavior-baseline for behavior
+  lineage or an accurately typed artifact/implementation dependency.
+
+Every archived authority, including phase-gate archives, preserves non-empty `.openspec.yaml`,
+`proposal.md`, `design.md`, and `tasks.md`, an exact schema binding, and exact delta capability/file
+closure. Artifact metadata, delta parsing, and the tree digest come from one stable pinned
+directory snapshot.
+
 List only direct prerequisites. If A depends on B and B depends on C, do not also add A → C
 unless it is independently necessary; the validator rejects redundant transitive edges.
 Dependencies live in `roadmap.json`, never invented `.openspec.yaml` fields.
@@ -285,6 +330,7 @@ Recognize structural headings, RENAMED `FROM`/`TO`, and REMOVED metadata only ou
 fences. Support backtick and tilde fences with Markdown's marker-length closing rule; a shorter
 inner marker cannot close a longer outer fence. Each REMOVED block contains exactly one non-empty
 `**Reason**:` and one non-empty `**Migration**:` before its first real Scenario, both outside
-fences. Both values are trimmed single-line strings and archive comparison is exact without
-Unicode normalization. Fenced examples remain raw body text and never create operations or satisfy
-metadata.
+fences. Both labels start at column zero with exactly that case and spelling; indented, lowercase,
+or mixed-case lookalikes are body prose, not metadata. Both values are trimmed single-line strings
+and archive comparison is exact without Unicode normalization. Fenced examples remain raw body
+text and never create operations or satisfy metadata.

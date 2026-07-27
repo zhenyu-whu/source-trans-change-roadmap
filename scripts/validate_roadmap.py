@@ -86,6 +86,13 @@ RECOMPUTE_CHECKS = {
     "requirement-headings",
 }
 ARTIFACT_NAMES = {"proposal", "specs", "design", "tasks"}
+SEMVER_RE = re.compile(
+    r"(?P<major>0|[1-9]\d*)\."
+    r"(?P<minor>0|[1-9]\d*)\."
+    r"(?P<patch>0|[1-9]\d*)"
+    r"(?:-(?P<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+)
 
 
 class Reporter:
@@ -119,6 +126,27 @@ def load_json(path: Path) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("{} must contain a JSON object".format(path))
     return payload
+
+
+def parse_canonical_semver(value: Any) -> Optional[Tuple[int, int, int]]:
+    if not isinstance(value, str):
+        return None
+    match = SEMVER_RE.fullmatch(value)
+    if match is None:
+        return None
+    prerelease = match.group("prerelease")
+    if prerelease is not None and any(
+        identifier.isdigit()
+        and len(identifier) > 1
+        and identifier.startswith("0")
+        for identifier in prerelease.split(".")
+    ):
+        return None
+    return (
+        int(match.group("major")),
+        int(match.group("minor")),
+        int(match.group("patch")),
+    )
 
 
 def write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -1566,7 +1594,26 @@ def validate_outline(
         reporter.error("type", "openspec", "must be an object")
         openspec = {}
     _reject_unknown(openspec, {"version", "schema"}, reporter, "openspec")
-    _require_text(openspec, "version", reporter, "openspec")
+    outline_openspec_version = _require_text(
+        openspec, "version", reporter, "openspec"
+    )
+    outline_openspec_semver = parse_canonical_semver(
+        openspec.get("version")
+    )
+    if (
+        outline_openspec_version
+        and (
+            openspec.get("version") != outline_openspec_version
+            or outline_openspec_semver is None
+        )
+    ):
+        reporter.error(
+            "openspec-version-semver",
+            "openspec.version",
+            (
+                "must be canonical SemVer without whitespace or a v prefix"
+            ),
+        )
     _require_text(openspec, "schema", reporter, "openspec")
     if outline.get("main_specs_mode") not in {
         "snapshot",
@@ -1803,6 +1850,20 @@ def validate_outline(
                     dep_path,
                     "requires specs-synced or archived",
                 )
+            if (
+                dep_type not in {"behavior-baseline", "phase-gate"}
+                and gate in {"specs-synced", "archived"}
+            ):
+                reporter.error(
+                    "ordinary-gate-scope",
+                    dep_path,
+                    (
+                        "specs-synced/archived are reserved for "
+                        "behavior-baseline authority; use "
+                        "artifacts-complete for propose-time artifact "
+                        "dependencies or implemented for apply-time work"
+                    ),
+                )
             if dep_type == "phase-gate" and gate != "outcome-verified":
                 reporter.error(
                     "phase-gate-outcome",
@@ -1955,6 +2016,19 @@ def validate_outline(
                     "retire-op-mismatch",
                     impact_path,
                     "retire may contain only REMOVED",
+                )
+            if (
+                effect == "retire"
+                and outline_openspec_semver is not None
+                and outline_openspec_semver[:2] == (1, 6)
+            ):
+                reporter.error(
+                    "retire-unsupported-openspec-1-6",
+                    impact_path,
+                    (
+                        "OpenSpec 1.6.x has no executable whole-capability "
+                        "retirement workflow"
+                    ),
                 )
             cap_history.setdefault(capability_id, []).append(
                 (order, name, effect)
@@ -5065,7 +5139,26 @@ def validate_roadmap(
         reporter.error("type", "openspec", "must be an object")
         openspec = {}
     _reject_unknown(openspec, {"version", "schema"}, reporter, "openspec")
-    _require_text(openspec, "version", reporter, "openspec")
+    openspec_version = _require_text(
+        openspec, "version", reporter, "openspec"
+    )
+    openspec_semver = parse_canonical_semver(
+        openspec.get("version")
+    )
+    if (
+        openspec_version
+        and (
+            openspec.get("version") != openspec_version
+            or openspec_semver is None
+        )
+    ):
+        reporter.error(
+            "openspec-version-semver",
+            "openspec.version",
+            (
+                "must be canonical SemVer without whitespace or a v prefix"
+            ),
+        )
     schema = _require_text(openspec, "schema", reporter, "openspec")
 
     main_specs = roadmap.get("main_specs_baseline")
@@ -5534,6 +5627,21 @@ def validate_roadmap(
                     "behavior-baseline-gate",
                     dep_path,
                     "behavior-baseline dependencies require specs-synced or archived",
+                )
+            if (
+                dependency_type
+                not in {"behavior-baseline", "phase-gate"}
+                and gate in {"specs-synced", "archived"}
+            ):
+                reporter.error(
+                    "ordinary-gate-scope",
+                    dep_path,
+                    (
+                        "specs-synced/archived are reserved for "
+                        "behavior-baseline authority; use "
+                        "artifacts-complete for propose-time artifact "
+                        "dependencies or implemented for apply-time work"
+                    ),
                 )
             if (
                 dependency_type == "phase-gate"
@@ -6492,10 +6600,8 @@ def validate_roadmap(
             effect = impact.get("capability_effect")
             if (
                 effect == "retire"
-                and isinstance(openspec.get("version"), str)
-                and re.fullmatch(
-                    r"1\.6(?:\.\d+)?", openspec["version"]
-                )
+                and openspec_semver is not None
+                and openspec_semver[:2] == (1, 6)
             ):
                 reporter.error(
                     (

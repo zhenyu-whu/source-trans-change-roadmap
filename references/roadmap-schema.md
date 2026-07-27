@@ -53,7 +53,7 @@ Other required full-roadmap fields are:
 - `title`, selected `lens`, and `planning_profile`
 - ordered, unique `stage_order`
 - `stage_gates`
-- local `openspec.version` and `openspec.schema`
+- canonical-SemVer `openspec.version` and local `openspec.schema`
 - `main_specs_baseline`
 - exact `source_set_digest` and ranked `source_authority`
 - `capabilities`, `changes`, `enablers`, `milestones`
@@ -308,6 +308,21 @@ Allowed types:
 
 Allowed ordinary gates are `artifacts-complete`, `implemented`, `specs-synced`, and `archived`.
 `outcome-verified` is reserved for `phase-gate`.
+
+Ordinary edges have two execution scopes:
+
+- propose-time: behavior-baseline at `specs-synced`/`archived`, and non-behavior
+  `artifacts-complete`;
+- apply-time: every `implemented` edge, including a decision dependency.
+
+The resolver records scope/status per direct edge. Apply-time edges emit `UNVERIFIED`
+`apply_preconditions`, are copied into task handoff, and make `apply_eligible` false without making
+`propose_eligible` false. Non-behavior `specs-synced`/`archived` combinations are invalid.
+
+Propose-time behavior authority requires a unique complete dated archive. Artifact-complete may use
+a complete active tree or a stronger archive. Both bind `.openspec.yaml`, proposal, design, tasks,
+and exact delta closure from one stable tree snapshot; the active form additionally passes pinned
+strict change validation. Archived `.openspec.yaml` binds the roadmap schema exactly.
 
 For each capability history, a later touch has one direct edge to the immediately preceding touch.
 That edge is `behavior-baseline` at `specs-synced` or `archived`. It remains direct even when
@@ -620,7 +635,9 @@ canonical `order` is higher than the propose target. An already archived target 
 changes without archives are skipped, but optional archives are validated and included. Every
 discovered archive independently closes its delta capability/operation set against its roadmap
 change, binds each REMOVED reason/migration exactly by requirement identity, has no active twin,
-and contributes its tree digest to the complete archive-set digest.
+contains non-empty `.openspec.yaml`, proposal, design, and tasks with an exact schema binding, and
+contributes its tree digest to the complete archive-set digest. Artifact closure, delta parsing,
+and that digest use the same pinned directory snapshot.
 Every declared dependency of an archived overlay must also be archived, and a phase-gated overlay
 cannot cross a gate that is not applicable to the current target.
 
@@ -673,11 +690,20 @@ The ordinary resolver first performs strict canonical validation, including zero
 validates the executing skill provenance. It then:
 
 1. replays source discovery and freshness;
-2. recomputes authoritative archive/outcome stage-gate receipts;
-3. checks live main-spec state, substantive Purpose, full current MODIFIED/RENAMED blocks, Scenario names, and
-   requirement identities;
-4. resolves exact source excerpts;
-5. emits stage-gate, summary/slot → operation → seed, and exact expected-post-state handoffs.
+2. resolves ordinary propose-time authority and emits apply-time preconditions;
+3. recomputes authoritative archive/outcome stage-gate receipts;
+4. strictly validates live specs and checks each complete fence-aware main-spec envelope: document
+   prefix/title, Purpose, H2 order, non-Requirements sections, Requirements prefix/interstitials/
+   suffix, exact requirement order, and full current MODIFIED/RENAMED blocks;
+5. resolves exact excerpts from the same stable bytes used for freshness and binds an excerpt
+   digest;
+6. emits ordinary/stage-gate, summary/slot → operation → seed, and exact expected-post-state
+   handoffs.
+
+Archive delta parsing and tree hashing share one stable byte snapshot. Immediately before success,
+the resolver rechecks every pinned source, main spec, archive, active artifact tree, ordinary
+authority, and phase authority. Its final filesystem operation is the propose target's canonical
+archive precondition; no later strict/tool call may reopen a target-archive creation window.
 
 Only while creating the initial revised root/middle/high-risk forward evidence may the caller use
 `--forward-test-bootstrap`. That mode accepts exactly one uniquely declared representative and

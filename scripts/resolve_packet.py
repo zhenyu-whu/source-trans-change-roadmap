@@ -18,11 +18,13 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from index_sources import (
     build_document,
     discover_from_descriptors,
+    normalize_text,
     resolve_portable_path,
 )
 from openspec_delta import (
     is_placeholder_purpose,
     normalize_contract_text,
+    normalize_markdown_block,
     parse_delta_spec,
     parse_main_spec,
 )
@@ -93,6 +95,46 @@ def _fresh_index(
                 }
             )
             continue
+        if Path(current["path"]).is_absolute():
+            source_bytes, source_error, source_revision = (
+                _read_stable_absolute_file_snapshot(path)
+            )
+        else:
+            source_bytes, source_error, source_revision = (
+                _read_safe_project_file_snapshot(
+                    root, current["path"]
+                )
+            )
+        if (
+            source_error is not None
+            or source_bytes is None
+            or source_revision is None
+        ):
+            failures.append(
+                {
+                    "code": "source-snapshot-unreadable",
+                    "path": current["path"],
+                    "message": source_error,
+                }
+            )
+            continue
+        stable_sha = hashlib.sha256(source_bytes).hexdigest()
+        if stable_sha != current["sha256"]:
+            failures.append(
+                {
+                    "code": "source-snapshot-read-race",
+                    "path": current["path"],
+                    "expected": current["sha256"],
+                    "actual": stable_sha,
+                    "message": (
+                        "source changed between index reconstruction and "
+                        "pinned byte capture"
+                    ),
+                }
+            )
+            continue
+        current["_snapshot_bytes"] = source_bytes
+        current["_revision_snapshot"] = source_revision
         current_documents.append(current)
         current_by_path[current["path"]] = current
 
@@ -210,8 +252,17 @@ def _read_excerpt(
     document: Dict[str, Any],
     section: Dict[str, Any],
 ) -> str:
-    path = resolve_portable_path(root, document["path"])
-    lines = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    raw = document.get("_snapshot_bytes")
+    if not isinstance(raw, bytes):
+        raise ValueError(
+            "source document has no pinned freshness bytes"
+        )
+    lines = (
+        raw.decode("utf-8")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .split("\n")
+    )
     return "\n".join(lines[section["line_start"] - 1 : section["line_end"]]).rstrip()
 
 
@@ -223,7 +274,10 @@ def _requirement_headings(text: str) -> List[str]:
 
 
 def _resolve_main_specs(
-    root: Path, roadmap: Dict[str, Any], change: Dict[str, Any]
+    root: Path,
+    roadmap: Dict[str, Any],
+    change: Dict[str, Any],
+    verified_lineage_capabilities: Optional[Set[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     baseline = roadmap["main_specs_baseline"]
     mode = baseline["mode"]
@@ -241,18 +295,7 @@ def _resolve_main_specs(
         if isinstance(snapshot, dict)
         and isinstance(snapshot.get("capability"), str)
     }
-    current_order = change.get("order")
-    prior_touched_capabilities = {
-        prior_impact.get("capability")
-        for prior_change in roadmap.get("changes", [])
-        if isinstance(prior_change, dict)
-        and isinstance(prior_change.get("order"), int)
-        and isinstance(current_order, int)
-        and prior_change["order"] < current_order
-        for prior_impact in prior_change.get("capability_impacts", [])
-        if isinstance(prior_impact, dict)
-        and isinstance(prior_impact.get("capability"), str)
-    }
+    lineage_capabilities = verified_lineage_capabilities or set()
     seeds_by_capability = {
         spec.get("capability"): {
             seed.get("name"): seed
@@ -272,12 +315,24 @@ def _resolve_main_specs(
         exists = path.is_file()
         actual_state = "present" if exists else "absent"
         actual_sha: Optional[str] = None
+        revision_snapshot: Optional[Dict[str, Any]] = None
         headings: List[str] = []
         requirements: List[Dict[str, Any]] = []
         purpose: Optional[str] = None
         if exists:
             try:
-                raw = path.read_bytes()
+                (
+                    raw,
+                    safe_error,
+                    revision_snapshot,
+                ) = _read_safe_project_file_snapshot(
+                    root, relative_path
+                )
+                if safe_error is not None or raw is None:
+                    raise OSError(
+                        safe_error
+                        or "main spec safe snapshot is unavailable"
+                    )
                 actual_sha = hashlib.sha256(raw).hexdigest()
                 parsed_main = parse_main_spec(raw.decode("utf-8"))
                 headings = [
@@ -327,6 +382,7 @@ def _resolve_main_specs(
             "purpose": purpose,
             "requirement_headings": headings,
             "requirements": requirements,
+            "_revision_snapshot": revision_snapshot,
         }
         snapshots.append(snapshot)
         if actual_state != expected["state"]:
@@ -357,12 +413,15 @@ def _resolve_main_specs(
                 }
             )
             continue
-        first_brownfield_touch = (
+        initial_brownfield_authority_required = (
             capability_records.get(capability_id, {}).get("lifecycle")
             == "existing"
-            and capability_id not in prior_touched_capabilities
+            and capability_id not in lineage_capabilities
         )
-        if first_brownfield_touch and actual_state == "present":
+        if (
+            initial_brownfield_authority_required
+            and actual_state == "present"
+        ):
             initial_snapshot = baseline_snapshots.get(capability_id)
             expected_initial_sha = (
                 initial_snapshot.get("sha256")
@@ -513,6 +572,7 @@ def _resolve_refs(
     indexed_documents: Dict[str, Dict[str, Any]],
     indexed_sections: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]],
     current_documents: Dict[str, Dict[str, Any]],
+    failures: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     resolved: List[Dict[str, Any]] = []
     seen: Set[str] = set()
@@ -528,6 +588,44 @@ def _resolve_refs(
             for section in current_document["sections"]
             if section["section_id"] == section_id
         )
+        try:
+            excerpt = _read_excerpt(
+                root, current_document, current_section
+            )
+        except (UnicodeError, ValueError) as error:
+            if failures is not None:
+                failures.append(
+                    {
+                        "code": "source-excerpt-unreadable",
+                        "doc_id": ref["doc_id"],
+                        "section_id": section_id,
+                        "path": indexed_document["path"],
+                        "message": str(error),
+                    }
+                )
+            continue
+        excerpt_sha = hashlib.sha256(
+            normalize_text(excerpt).encode("utf-8")
+        ).hexdigest()
+        if excerpt_sha != current_section["content_sha256"]:
+            if failures is not None:
+                failures.append(
+                    {
+                        "code": "source-excerpt-digest-mismatch",
+                        "doc_id": ref["doc_id"],
+                        "section_id": section_id,
+                        "path": indexed_document["path"],
+                        "expected": current_section[
+                            "content_sha256"
+                        ],
+                        "actual": excerpt_sha,
+                        "message": (
+                            "emitted excerpt differs from its pinned "
+                            "freshness-stage section digest"
+                        ),
+                    }
+                )
+            continue
         resolved.append(
             {
                 "doc_id": ref["doc_id"],
@@ -537,8 +635,9 @@ def _resolve_refs(
                 "line_start": current_section["line_start"],
                 "line_end": current_section["line_end"],
                 "content_sha256": current_section["content_sha256"],
+                "excerpt_sha256": excerpt_sha,
                 "rationale": ref["rationale"],
-                "excerpt": _read_excerpt(root, current_document, current_section),
+                "excerpt": excerpt,
             }
         )
     return resolved
@@ -550,6 +649,7 @@ def _resolve_source_contract(
     indexed_documents: Dict[str, Dict[str, Any]],
     indexed_sections: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]],
     current_documents: Dict[str, Dict[str, Any]],
+    failures: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     return {
         "must_read": _resolve_refs(
@@ -558,6 +658,7 @@ def _resolve_source_contract(
             indexed_documents,
             indexed_sections,
             current_documents,
+            failures,
         ),
         "related_read": _resolve_refs(
             contract["related_read"],
@@ -565,6 +666,7 @@ def _resolve_source_contract(
             indexed_documents,
             indexed_sections,
             current_documents,
+            failures,
         ),
         "negative_and_deferred_read": _resolve_refs(
             contract["negative_and_deferred_read"],
@@ -572,6 +674,7 @@ def _resolve_source_contract(
             indexed_documents,
             indexed_sections,
             current_documents,
+            failures,
         ),
         "resolution_notes": contract["resolution_notes"],
     }
@@ -610,15 +713,93 @@ def _outcome_receipt_digest(receipt: Dict[str, Any]) -> str:
 def _read_safe_project_file(
     root: Path, relative_path: Any
 ) -> Tuple[Optional[bytes], Optional[str]]:
+    raw, error, _ = _read_safe_project_file_snapshot(
+        root, relative_path
+    )
+    return raw, error
+
+
+def _stat_fingerprint(metadata: os.stat_result) -> Tuple[int, ...]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_mode,
+        metadata.st_nlink,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def _read_stable_absolute_file_snapshot(
+    path: Path,
+) -> Tuple[Optional[bytes], Optional[str], Optional[Dict[str, Any]]]:
+    if not path.is_absolute():
+        return None, "path must be absolute", None
+    file_fd: Optional[int] = None
+    try:
+        lexical_before = path.lstat()
+        file_fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        opened = os.fstat(file_fd)
+        fingerprint = _stat_fingerprint(opened)
+        if (
+            not stat.S_ISREG(lexical_before.st_mode)
+            or lexical_before.st_nlink != 1
+            or not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or _stat_fingerprint(lexical_before) != fingerprint
+        ):
+            return (
+                None,
+                "source changed or is not a single-link regular file",
+                None,
+            )
+        chunks: List[bytes] = []
+        while True:
+            chunk = os.read(file_fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if (
+            _stat_fingerprint(os.fstat(file_fd)) != fingerprint
+            or _stat_fingerprint(path.lstat()) != fingerprint
+            or len(raw) != opened.st_size
+        ):
+            return None, "source changed while it was being read", None
+        return (
+            raw,
+            None,
+            {
+                "path": str(path),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "stat": list(fingerprint),
+            },
+        )
+    except OSError as error:
+        return None, str(error), None
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+
+
+def _read_safe_project_file_snapshot(
+    root: Path, relative_path: Any
+) -> Tuple[Optional[bytes], Optional[str], Optional[Dict[str, Any]]]:
     if (
         not isinstance(relative_path, str)
         or not relative_path
         or Path(relative_path).is_absolute()
         or ".." in Path(relative_path).parts
     ):
-        return None, "path must be project-relative without '..'"
-    root_fd: Optional[int] = None
-    current_fd: Optional[int] = None
+        return None, "path must be project-relative without '..'", None
+    opened_fds: List[int] = []
+    directory_chain: List[
+        Tuple[int, str, int, Tuple[int, ...]]
+    ] = []
     file_fd: Optional[int] = None
     flags = (
         os.O_RDONLY
@@ -627,119 +808,690 @@ def _read_safe_project_file(
     )
     try:
         root_fd = os.open(root, flags)
+        opened_fds.append(root_fd)
         current_fd = root_fd
         parts = Path(relative_path).parts
         for part in parts[:-1]:
+            lexical_before = os.stat(
+                part, dir_fd=current_fd, follow_symlinks=False
+            )
             next_fd = os.open(part, flags, dir_fd=current_fd)
-            if current_fd != root_fd:
-                os.close(current_fd)
+            opened_fds.append(next_fd)
+            opened = os.fstat(next_fd)
+            if (
+                not stat.S_ISDIR(lexical_before.st_mode)
+                or not stat.S_ISDIR(opened.st_mode)
+                or _stat_fingerprint(lexical_before)
+                != _stat_fingerprint(opened)
+            ):
+                return (
+                    None,
+                    "directory component changed or is not a real directory",
+                    None,
+                )
+            directory_chain.append(
+                (
+                    current_fd,
+                    part,
+                    next_fd,
+                    _stat_fingerprint(opened),
+                )
+            )
             current_fd = next_fd
+        lexical_before = os.stat(
+            parts[-1], dir_fd=current_fd, follow_symlinks=False
+        )
         file_fd = os.open(
             parts[-1],
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=current_fd,
         )
         opened = os.fstat(file_fd)
-        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
-            return None, "target must be a single-link regular file"
-        lexical = os.stat(
-            parts[-1], dir_fd=current_fd, follow_symlinks=False
-        )
         if (
-            lexical.st_dev != opened.st_dev
-            or lexical.st_ino != opened.st_ino
-            or not stat.S_ISREG(lexical.st_mode)
-            or lexical.st_nlink != 1
+            not stat.S_ISREG(lexical_before.st_mode)
+            or lexical_before.st_nlink != 1
+            or not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or _stat_fingerprint(lexical_before)
+            != _stat_fingerprint(opened)
         ):
-            return None, "target changed or is not a regular file"
+            return (
+                None,
+                "target changed or is not a single-link regular file",
+                None,
+            )
         chunks = []
         while True:
             chunk = os.read(file_fd, 1024 * 1024)
             if not chunk:
                 break
             chunks.append(chunk)
-        return b"".join(chunks), None
+        raw = b"".join(chunks)
+        opened_after = os.fstat(file_fd)
+        lexical_after = os.stat(
+            parts[-1], dir_fd=current_fd, follow_symlinks=False
+        )
+        opened_fingerprint = _stat_fingerprint(opened)
+        if (
+            _stat_fingerprint(opened_after) != opened_fingerprint
+            or _stat_fingerprint(lexical_after) != opened_fingerprint
+            or len(raw) != opened.st_size
+        ):
+            return None, "target changed while it was being read", None
+        for (
+            parent_fd,
+            part,
+            child_fd,
+            expected_fingerprint,
+        ) in directory_chain:
+            lexical_after = os.stat(
+                part, dir_fd=parent_fd, follow_symlinks=False
+            )
+            if (
+                _stat_fingerprint(os.fstat(child_fd))
+                != expected_fingerprint
+                or _stat_fingerprint(lexical_after)
+                != expected_fingerprint
+            ):
+                return (
+                    None,
+                    "directory component changed while target was read",
+                    None,
+                )
+        return (
+            raw,
+            None,
+            {
+                "path": relative_path,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "stat": list(opened_fingerprint),
+                "directory_stats": [
+                    {
+                        "name": part,
+                        "stat": list(expected_fingerprint),
+                    }
+                    for _, part, _, expected_fingerprint in directory_chain
+                ],
+            },
+        )
     except OSError as error:
-        return None, str(error)
+        return None, str(error), None
     finally:
         if file_fd is not None:
             os.close(file_fd)
-        if current_fd is not None and current_fd != root_fd:
-            os.close(current_fd)
+        for descriptor in reversed(opened_fds):
+            os.close(descriptor)
+
+
+def _safe_directory_snapshot(
+    root: Path, directory: Path
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    failures: List[Dict[str, Any]] = []
+    try:
+        relative_directory = directory.relative_to(root)
+    except ValueError:
+        return None, [
+            {
+                "code": "unsafe-archive-tree-path",
+                "path": str(directory),
+                "message": "archive directory must be inside project root",
+            }
+        ]
+    if not relative_directory.parts:
+        return None, [
+            {
+                "code": "unsafe-archive-tree-path",
+                "path": str(directory),
+                "message": "project root cannot be used as an archive tree",
+            }
+        ]
+
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    root_fd: Optional[int] = None
+    path_fds: List[int] = []
+    path_chain: List[
+        Tuple[int, str, int, Tuple[int, ...]]
+    ] = []
+    records: List[Dict[str, Any]] = []
+    revision_records: List[Dict[str, Any]] = []
+    file_bytes: Dict[str, bytes] = {}
+
+    def failure(code: str, path: str, message: str) -> None:
+        failures.append(
+            {"code": code, "path": path, "message": message}
+        )
+
+    def visit(
+        directory_fd: int,
+        relative_parts: Tuple[str, ...],
+    ) -> None:
+        directory_before = os.fstat(directory_fd)
+        directory_fingerprint = _stat_fingerprint(directory_before)
+        try:
+            names_before = sorted(os.listdir(directory_fd))
+        except OSError as error:
+            failure(
+                "archive-tree-unreadable",
+                "/".join(relative_parts),
+                str(error),
+            )
+            return
+        for name in names_before:
+            entry_parts = relative_parts + (name,)
+            entry_relative = "/".join(entry_parts)
+            try:
+                lexical_before = os.stat(
+                    name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+            except OSError as error:
+                failure(
+                    "archive-tree-unreadable",
+                    entry_relative,
+                    str(error),
+                )
+                continue
+            entry_fingerprint = _stat_fingerprint(lexical_before)
+            if stat.S_ISDIR(lexical_before.st_mode):
+                child_fd: Optional[int] = None
+                try:
+                    child_fd = os.open(
+                        name, directory_flags, dir_fd=directory_fd
+                    )
+                    child_opened = os.fstat(child_fd)
+                    if (
+                        not stat.S_ISDIR(child_opened.st_mode)
+                        or _stat_fingerprint(child_opened)
+                        != entry_fingerprint
+                    ):
+                        failure(
+                            "unsafe-archive-tree-entry",
+                            entry_relative,
+                            "directory changed while it was opened",
+                        )
+                        continue
+                    records.append(
+                        {
+                            "path": entry_relative,
+                            "kind": "directory",
+                        }
+                    )
+                    revision_records.append(
+                        {
+                            "path": entry_relative,
+                            "kind": "directory",
+                            "stat": list(entry_fingerprint),
+                        }
+                    )
+                    visit(child_fd, entry_parts)
+                    lexical_after = os.stat(
+                        name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                    if (
+                        _stat_fingerprint(os.fstat(child_fd))
+                        != entry_fingerprint
+                        or _stat_fingerprint(lexical_after)
+                        != entry_fingerprint
+                    ):
+                        failure(
+                            "archive-tree-revision-drift",
+                            entry_relative,
+                            "directory changed during snapshot capture",
+                        )
+                except OSError as error:
+                    failure(
+                        "archive-tree-unreadable",
+                        entry_relative,
+                        str(error),
+                    )
+                finally:
+                    if child_fd is not None:
+                        os.close(child_fd)
+                continue
+            if not stat.S_ISREG(lexical_before.st_mode):
+                failure(
+                    "unsafe-archive-tree-entry",
+                    entry_relative,
+                    (
+                        "archive entries must be directories or "
+                        "single-link regular files"
+                    ),
+                )
+                continue
+            if lexical_before.st_nlink != 1:
+                failure(
+                    "unsafe-archive-tree-entry",
+                    entry_relative,
+                    "archive files must have exactly one hard link",
+                )
+                continue
+            file_fd: Optional[int] = None
+            try:
+                file_fd = os.open(
+                    name,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=directory_fd,
+                )
+                file_opened = os.fstat(file_fd)
+                if (
+                    not stat.S_ISREG(file_opened.st_mode)
+                    or file_opened.st_nlink != 1
+                    or _stat_fingerprint(file_opened)
+                    != entry_fingerprint
+                ):
+                    failure(
+                        "unsafe-archive-tree-entry",
+                        entry_relative,
+                        "file changed while it was opened",
+                    )
+                    continue
+                chunks: List[bytes] = []
+                while True:
+                    chunk = os.read(file_fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                file_after = os.fstat(file_fd)
+                lexical_after = os.stat(
+                    name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+                if (
+                    _stat_fingerprint(file_after) != entry_fingerprint
+                    or _stat_fingerprint(lexical_after)
+                    != entry_fingerprint
+                    or len(raw) != file_opened.st_size
+                ):
+                    failure(
+                        "archive-tree-revision-drift",
+                        entry_relative,
+                        "file changed during snapshot capture",
+                    )
+                    continue
+                digest = hashlib.sha256(raw).hexdigest()
+                records.append(
+                    {
+                        "path": entry_relative,
+                        "kind": "file",
+                        "sha256": digest,
+                    }
+                )
+                revision_records.append(
+                    {
+                        "path": entry_relative,
+                        "kind": "file",
+                        "sha256": digest,
+                        "stat": list(entry_fingerprint),
+                    }
+                )
+                file_bytes[entry_relative] = raw
+            except OSError as error:
+                failure(
+                    "archive-tree-unreadable",
+                    entry_relative,
+                    str(error),
+                )
+            finally:
+                if file_fd is not None:
+                    os.close(file_fd)
+        try:
+            names_after = sorted(os.listdir(directory_fd))
+            directory_after = os.fstat(directory_fd)
+        except OSError as error:
+            failure(
+                "archive-tree-unreadable",
+                "/".join(relative_parts),
+                str(error),
+            )
+            return
+        if (
+            names_after != names_before
+            or _stat_fingerprint(directory_after)
+            != directory_fingerprint
+        ):
+            failure(
+                "archive-tree-membership-drift",
+                "/".join(relative_parts),
+                "directory membership changed during snapshot capture",
+            )
+
+    try:
+        root_fd = os.open(root, directory_flags)
+        current_fd = root_fd
+        for part in relative_directory.parts:
+            lexical_before = os.stat(
+                part, dir_fd=current_fd, follow_symlinks=False
+            )
+            next_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            path_fds.append(next_fd)
+            opened = os.fstat(next_fd)
+            if (
+                not stat.S_ISDIR(lexical_before.st_mode)
+                or not stat.S_ISDIR(opened.st_mode)
+                or _stat_fingerprint(lexical_before)
+                != _stat_fingerprint(opened)
+            ):
+                failure(
+                    "unsafe-archive-tree-entry",
+                    str(relative_directory),
+                    "archive path changed or contains a symlink",
+                )
+                break
+            path_chain.append(
+                (
+                    current_fd,
+                    part,
+                    next_fd,
+                    _stat_fingerprint(opened),
+                )
+            )
+            current_fd = next_fd
+        else:
+            visit(
+                current_fd,
+                tuple(relative_directory.as_posix().split("/")),
+            )
+            for (
+                parent_fd,
+                part,
+                child_fd,
+                expected_fingerprint,
+            ) in path_chain:
+                lexical_after = os.stat(
+                    part,
+                    dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+                if (
+                    _stat_fingerprint(os.fstat(child_fd))
+                    != expected_fingerprint
+                    or _stat_fingerprint(lexical_after)
+                    != expected_fingerprint
+                ):
+                    failure(
+                        "archive-tree-revision-drift",
+                        str(relative_directory),
+                        "archive path changed during snapshot capture",
+                    )
+    except OSError as error:
+        failure(
+            "archive-tree-unreadable",
+            str(relative_directory),
+            str(error),
+        )
+    finally:
+        for descriptor in reversed(path_fds):
+            os.close(descriptor)
         if root_fd is not None:
             os.close(root_fd)
+
+    if failures:
+        return None, failures
+    records.sort(key=lambda item: (item["path"], item["kind"]))
+    revision_records.sort(
+        key=lambda item: (item["path"], item["kind"])
+    )
+    return (
+        {
+            "directory": relative_directory.as_posix(),
+            "tree_sha256": _canonical_digest(records),
+            "revision_sha256": _canonical_digest(revision_records),
+            "files": file_bytes,
+            "manifest": records,
+        },
+        [],
+    )
 
 
 def _safe_directory_digest(
     root: Path, directory: Path
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    records = []
+    snapshot, failures = _safe_directory_snapshot(root, directory)
+    return (
+        snapshot.get("tree_sha256")
+        if isinstance(snapshot, dict)
+        else None,
+        failures,
+    )
+
+
+def _terminal_source_snapshot_failures(
+    root: Path,
+    source_index: Dict[str, Any],
+    current_documents: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
     failures: List[Dict[str, Any]] = []
+    descriptors = source_index.get("source_inputs", [])
+    allow_outside_root = (
+        source_index.get("allow_outside_root") is True
+    )
     try:
-        entries = sorted(directory.rglob("*"))
-    except OSError as error:
-        return None, [
+        discovered = discover_from_descriptors(
+            root,
+            descriptors,
+            allow_outside_root=allow_outside_root,
+            require_nonempty=False,
+        )
+    except (OSError, ValueError) as error:
+        return [
             {
-                "code": "archive-tree-unreadable",
-                "path": str(directory),
+                "code": "source-terminal-discovery-failure",
                 "message": str(error),
             }
         ]
-    for entry in entries:
-        relative = str(entry.relative_to(root))
-        try:
-            metadata = entry.lstat()
-        except OSError as error:
+    expected_paths = {
+        str(resolve_portable_path(root, document["path"]).resolve())
+        for document in current_documents.values()
+    }
+    actual_paths = {str(path.resolve()) for path in discovered}
+    if actual_paths != expected_paths:
+        failures.append(
+            {
+                "code": "source-terminal-membership-drift",
+                "expected": sorted(expected_paths),
+                "actual": sorted(actual_paths),
+                "message": (
+                    "source discovery membership changed during packet "
+                    "resolution"
+                ),
+            }
+        )
+    for document in current_documents.values():
+        stored_path = document["path"]
+        if Path(stored_path).is_absolute():
+            raw, error, revision = (
+                _read_stable_absolute_file_snapshot(
+                    Path(stored_path)
+                )
+            )
+        else:
+            raw, error, revision = (
+                _read_safe_project_file_snapshot(root, stored_path)
+            )
+        captured_revision = document.get("_revision_snapshot")
+        if (
+            error is not None
+            or raw is None
+            or revision is None
+            or not isinstance(captured_revision, dict)
+        ):
             failures.append(
                 {
-                    "code": "archive-tree-unreadable",
-                    "path": relative,
-                    "message": str(error),
+                    "code": "source-terminal-unreadable",
+                    "path": stored_path,
+                    "message": error,
                 }
             )
             continue
-        if stat.S_ISLNK(metadata.st_mode):
+        if (
+            revision.get("sha256")
+            != captured_revision.get("sha256")
+            or revision.get("stat") != captured_revision.get("stat")
+        ):
             failures.append(
                 {
-                    "code": "unsafe-archive-tree-entry",
-                    "path": relative,
-                    "message": "archive trees cannot contain symlinks",
+                    "code": "source-terminal-revision-drift",
+                    "path": stored_path,
+                    "expected": captured_revision.get("sha256"),
+                    "actual": revision.get("sha256"),
+                    "message": (
+                        "source changed after freshness validation or "
+                        "excerpt materialization"
+                    ),
                 }
             )
-        elif stat.S_ISDIR(metadata.st_mode):
-            records.append(
-                {"path": relative, "kind": "directory"}
+    try:
+        final_discovered = discover_from_descriptors(
+            root,
+            descriptors,
+            allow_outside_root=allow_outside_root,
+            require_nonempty=False,
+        )
+    except (OSError, ValueError) as error:
+        failures.append(
+            {
+                "code": "source-terminal-discovery-failure",
+                "message": str(error),
+            }
+        )
+    else:
+        final_paths = {
+            str(path.resolve()) for path in final_discovered
+        }
+        if final_paths != actual_paths:
+            failures.append(
+                {
+                    "code": "source-terminal-membership-race",
+                    "expected": sorted(actual_paths),
+                    "actual": sorted(final_paths),
+                    "message": (
+                        "source membership changed during terminal "
+                        "revision fencing"
+                    ),
+                }
             )
-        elif stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
-            raw, error = _read_safe_project_file(root, relative)
-            if error is not None or raw is None:
+    return failures
+
+
+def _terminal_archive_snapshot_failures(
+    root: Path,
+    captured: Sequence[Tuple[Path, Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    failures: List[Dict[str, Any]] = []
+    for directory, expected in captured:
+        actual, snapshot_failures = _safe_directory_snapshot(
+            root, directory
+        )
+        failures.extend(snapshot_failures)
+        if (
+            actual is not None
+            and (
+                actual.get("tree_sha256")
+                != expected.get("tree_sha256")
+                or actual.get("revision_sha256")
+                != expected.get("revision_sha256")
+            )
+        ):
+            failures.append(
+                {
+                    "code": "archive-terminal-revision-drift",
+                    "path": str(directory.relative_to(root)),
+                    "expected_tree_sha256": expected.get(
+                        "tree_sha256"
+                    ),
+                    "actual_tree_sha256": actual.get("tree_sha256"),
+                    "message": (
+                        "archive changed after authoritative dependency "
+                        "materialization"
+                    ),
+                }
+            )
+    return failures
+
+
+def _terminal_main_spec_snapshot_failures(
+    root: Path,
+    snapshots: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    failures: List[Dict[str, Any]] = []
+    for snapshot in snapshots:
+        path = snapshot.get("path")
+        expected_state = snapshot.get("actual_state")
+        if not isinstance(path, str):
+            continue
+        if expected_state == "absent":
+            try:
+                resolve_portable_path(root, path).lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
                 failures.append(
                     {
-                        "code": "archive-tree-unreadable",
-                        "path": relative,
-                        "message": error,
+                        "code": "main-spec-terminal-unreadable",
+                        "path": path,
+                        "message": str(error),
                     }
                 )
             else:
-                records.append(
+                failures.append(
                     {
-                        "path": relative,
-                        "kind": "file",
-                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "code": "main-spec-terminal-state-drift",
+                        "path": path,
+                        "expected": "absent",
+                        "actual": "present",
+                        "message": (
+                            "main spec appeared after its precondition "
+                            "snapshot"
+                        ),
                     }
                 )
-        else:
+            continue
+        raw, error, revision = _read_safe_project_file_snapshot(
+            root, path
+        )
+        captured_revision = snapshot.get("_revision_snapshot")
+        if (
+            error is not None
+            or raw is None
+            or revision is None
+            or not isinstance(captured_revision, dict)
+        ):
             failures.append(
                 {
-                    "code": "unsafe-archive-tree-entry",
-                    "path": relative,
-                    "message": "archive entries must be directories or single-link regular files",
+                    "code": "main-spec-terminal-unreadable",
+                    "path": path,
+                    "message": error,
                 }
             )
-    return (
-        _canonical_digest(records) if not failures else None,
-        failures,
-    )
+            continue
+        if (
+            revision.get("sha256")
+            != captured_revision.get("sha256")
+            or revision.get("stat") != captured_revision.get("stat")
+        ):
+            failures.append(
+                {
+                    "code": "main-spec-terminal-revision-drift",
+                    "capability": snapshot.get("capability"),
+                    "path": path,
+                    "expected": captured_revision.get("sha256"),
+                    "actual": revision.get("sha256"),
+                    "message": (
+                        "main spec changed after its propose "
+                        "precondition snapshot"
+                    ),
+                }
+            )
+    return failures
 
 
 def _read_external_trust_policy(
@@ -1229,6 +1981,55 @@ def _target_archive_precondition(
     return failures
 
 
+def _authoritative_spec_validation_failures(
+    root: Path,
+    roadmap: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    try:
+        strict_specs = run_openspec_json(
+            root,
+            ["validate", "--specs", "--strict", "--json"],
+            str(roadmap.get("openspec", {}).get("version", "")),
+        )
+    except OpenSpecExecutionError as error:
+        return [
+            {
+                "code": "authoritative-spec-validation-failed",
+                "message": str(error),
+            }
+        ]
+    if strict_specs["report"].get("summary", {}).get(
+        "totals", {}
+    ).get("failed") != 0:
+        return [
+            {
+                "code": "authoritative-spec-validation-failed",
+                "message": (
+                    "strict main-spec validation reported failures"
+                ),
+            }
+        ]
+    return []
+
+
+def _has_applicable_stage_gate(
+    roadmap: Dict[str, Any], change: Dict[str, Any]
+) -> bool:
+    positions = {
+        stage: index
+        for index, stage in enumerate(
+            roadmap.get("stage_order", [])
+        )
+    }
+    target_position = positions.get(change.get("stage"), -1)
+    return any(
+        positions.get(gate.get("to_stage"), 10**9)
+        <= target_position
+        for gate in roadmap.get("stage_gates", [])
+        if isinstance(gate, dict)
+    )
+
+
 def _parsed_operation_keys(parsed: Dict[str, Any]) -> List[Tuple[str, ...]]:
     result: List[Tuple[str, ...]] = []
     for operation in ("ADDED", "MODIFIED", "REMOVED"):
@@ -1256,10 +2057,95 @@ def _roadmap_operation_keys(impact: Dict[str, Any]) -> List[Tuple[str, ...]]:
     return result
 
 
+def _verify_change_artifact_envelope(
+    root: Path,
+    change_name: str,
+    change_directory: Path,
+    snapshot: Dict[str, Any],
+    expected_schema: str,
+    *,
+    closure_code: str,
+    schema_code: str,
+) -> List[Dict[str, Any]]:
+    """Verify proposal artifacts from the same pinned directory snapshot."""
+
+    failures: List[Dict[str, Any]] = []
+    change_prefix = change_directory.relative_to(root).as_posix()
+    manifest_by_path = {
+        record.get("path"): record
+        for record in snapshot.get("manifest", [])
+        if isinstance(record, dict)
+        and isinstance(record.get("path"), str)
+    }
+    required_files = {
+        "{}/.openspec.yaml".format(change_prefix),
+        "{}/proposal.md".format(change_prefix),
+        "{}/design.md".format(change_prefix),
+        "{}/tasks.md".format(change_prefix),
+    }
+    missing_or_empty = [
+        path
+        for path in sorted(required_files)
+        if manifest_by_path.get(path, {}).get("kind") != "file"
+        or not isinstance(snapshot.get("files", {}).get(path), bytes)
+        or not snapshot["files"][path].strip()
+    ]
+    if missing_or_empty:
+        failures.append(
+            {
+                "code": closure_code,
+                "change": change_name,
+                "expected_nonempty_files": sorted(required_files),
+                "missing_or_empty": missing_or_empty,
+                "message": (
+                    "artifact authority requires non-empty config, "
+                    "proposal, design, and tasks bytes from the same "
+                    "pinned directory snapshot"
+                ),
+            }
+        )
+
+    config_path = "{}/.openspec.yaml".format(change_prefix)
+    config_bytes = snapshot.get("files", {}).get(config_path)
+    try:
+        config_text = (
+            config_bytes.decode("utf-8")
+            if isinstance(config_bytes, bytes)
+            else ""
+        )
+    except UnicodeDecodeError:
+        config_text = ""
+    schema_values = [
+        match.group(1)
+        for line in config_text.splitlines()
+        for match in [
+            re.fullmatch(r"schema:[ \t]*(\S+)[ \t]*", line)
+        ]
+        if match is not None
+    ]
+    if schema_values != [expected_schema]:
+        failures.append(
+            {
+                "code": schema_code,
+                "change": change_name,
+                "path": config_path,
+                "expected": expected_schema,
+                "actual": schema_values,
+                "message": (
+                    ".openspec.yaml must contain exactly one "
+                    "column-zero schema binding equal to the canonical "
+                    "roadmap schema"
+                ),
+            }
+        )
+    return failures
+
+
 def _verify_archived_delta(
     root: Path,
     roadmap_change: Dict[str, Any],
     archive_directory: Path,
+    archive_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
     failures: List[Dict[str, Any]] = []
     parsed_by_capability: Dict[str, Dict[str, Any]] = {}
@@ -1267,60 +2153,92 @@ def _verify_archived_delta(
         impact["capability"]: impact
         for impact in roadmap_change.get("capability_impacts", [])
     }
-    delta_root = archive_directory / "specs"
-    try:
-        delta_entries = list(delta_root.iterdir())
-    except OSError as error:
+    snapshot = archive_snapshot
+    if snapshot is None:
+        snapshot, snapshot_failures = _safe_directory_snapshot(
+            root, archive_directory
+        )
+        failures.extend(snapshot_failures)
+    if not isinstance(snapshot, dict):
         return {}, [
+            *failures,
+            *(
+                []
+                if failures
+                else [
+                    {
+                        "code": "archived-delta-root-unreadable",
+                        "change": roadmap_change["name"],
+                        "message": (
+                            "archive snapshot could not be captured"
+                        ),
+                    }
+                ]
+            ),
+        ]
+    archive_relative = archive_directory.relative_to(root).as_posix()
+    delta_root_relative = "{}/specs".format(archive_relative)
+    manifest = snapshot.get("manifest", [])
+    manifest_by_path = {
+        record.get("path"): record
+        for record in manifest
+        if isinstance(record, dict)
+        and isinstance(record.get("path"), str)
+    }
+    if manifest_by_path.get(delta_root_relative, {}).get(
+        "kind"
+    ) != "directory":
+        failures.append(
             {
                 "code": "archived-delta-root-unreadable",
                 "change": roadmap_change["name"],
-                "message": str(error),
+                "path": delta_root_relative,
+                "message": "archive snapshot has no real specs directory",
             }
-        ]
-    actual_capabilities = set()
-    for capability_directory in delta_entries:
-        try:
-            metadata = capability_directory.lstat()
-        except OSError as error:
+        )
+    expected_delta_paths: Set[str] = {delta_root_relative}
+    actual_capabilities: Set[str] = set()
+    for capability in sorted(impact_by_capability):
+        capability_relative = "{}/{}".format(
+            delta_root_relative, capability
+        )
+        delta_relative = "{}/spec.md".format(capability_relative)
+        expected_delta_paths.update(
+            {capability_relative, delta_relative}
+        )
+        if manifest_by_path.get(capability_relative, {}).get(
+            "kind"
+        ) == "directory":
+            actual_capabilities.add(capability)
+        else:
             failures.append(
                 {
                     "code": "archived-delta-directory-unreadable",
                     "change": roadmap_change["name"],
-                    "path": str(capability_directory.relative_to(root)),
-                    "message": str(error),
+                    "capability": capability,
+                    "path": capability_relative,
+                    "message": (
+                        "archive snapshot has no real capability directory"
+                    ),
                 }
             )
             continue
-        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(
-            metadata.st_mode
-        ):
-            failures.append(
-                {
-                    "code": "unsafe-archived-delta-directory",
-                    "path": str(capability_directory.relative_to(root)),
-                    "message": "delta capability path must be a real directory",
-                }
-            )
-            continue
-        capability = capability_directory.name
-        actual_capabilities.add(capability)
         impact = impact_by_capability.get(capability)
-        if impact is None:
-            continue
-        delta_relative = str(
-            (capability_directory / "spec.md").relative_to(root)
-        )
-        delta_bytes, error = _read_safe_project_file(
-            root, delta_relative
-        )
-        if error is not None or delta_bytes is None:
+        delta_bytes = snapshot.get("files", {}).get(delta_relative)
+        if (
+            manifest_by_path.get(delta_relative, {}).get("kind")
+            != "file"
+            or not isinstance(delta_bytes, bytes)
+        ):
             failures.append(
                 {
                     "code": "archived-delta-unreadable",
                     "capability": capability,
                     "path": delta_relative,
-                    "message": error,
+                    "message": (
+                        "delta spec is absent from the pinned archive "
+                        "byte manifest"
+                    ),
                 }
             )
             continue
@@ -1406,14 +2324,40 @@ def _verify_archived_delta(
                     "message": conflict["message"],
                 }
             )
-    if actual_capabilities != set(impact_by_capability):
+    actual_delta_paths = {
+        path
+        for path in manifest_by_path
+        if path == delta_root_relative
+        or path.startswith(delta_root_relative + "/")
+    }
+    actual_direct_capabilities = {
+        PurePosixPath(path).name
+        for path, record in manifest_by_path.items()
+        if PurePosixPath(path).parent.as_posix()
+        == delta_root_relative
+        and record.get("kind") == "directory"
+    }
+    if actual_direct_capabilities != set(impact_by_capability):
         failures.append(
             {
                 "code": "archived-delta-capability-closure",
                 "change": roadmap_change["name"],
                 "expected": sorted(impact_by_capability),
-                "actual": sorted(actual_capabilities),
+                "actual": sorted(actual_direct_capabilities),
                 "message": "archived delta capabilities must exactly match roadmap impacts",
+            }
+        )
+    if actual_delta_paths != expected_delta_paths:
+        failures.append(
+            {
+                "code": "archived-delta-file-closure",
+                "change": roadmap_change["name"],
+                "expected": sorted(expected_delta_paths),
+                "actual": sorted(actual_delta_paths),
+                "message": (
+                    "archive specs tree must contain exactly one spec.md "
+                    "for every roadmap capability impact"
+                ),
             }
         )
     return parsed_by_capability, failures
@@ -1437,15 +2381,158 @@ def _openspec_16_rebuilt_requirement_raw(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", raw).rstrip() + "\n"
 
 
+def _parsed_spec_shell(
+    parsed: Dict[str, Any],
+    content: str,
+    *,
+    rebuilt: bool,
+) -> Dict[str, Any]:
+    purpose = str(parsed.get("purpose", ""))
+    if rebuilt:
+        purpose = re.sub(r"\n{3,}", "\n\n", purpose)
+    sections = list(parsed.get("sections", []))
+
+    def rebuilt_fragment(value: str) -> str:
+        normalized = normalize_markdown_block(value)
+        if rebuilt:
+            normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+        return normalized
+
+    def section_contract(section: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "title": section["title"],
+            "raw": (
+                _openspec_16_rebuilt_requirement_raw(section["raw"])
+                if rebuilt
+                else section["raw"]
+            ),
+        }
+
+    content_lines = (
+        content.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .split("\n")
+    )
+    spans = parsed.get("spans", {})
+    section_spans = spans.get("sections", [])
+    first_section_start = (
+        section_spans[0].get("start_line")
+        if section_spans
+        and isinstance(section_spans[0], dict)
+        and isinstance(
+            section_spans[0].get("start_line"), int
+        )
+        else None
+    )
+    document_prefix = rebuilt_fragment(
+        "\n".join(
+            content_lines[:first_section_start]
+            if first_section_start is not None
+            else content_lines
+        )
+    )
+    requirement_sections = [
+        section
+        for section in sections
+        if section.get("title") == "Requirements"
+    ]
+    requirement_prefix = ""
+    requirement_suffix = ""
+    requirement_interstitials: List[str] = []
+    if len(requirement_sections) == 1:
+        requirement_section_span = next(
+            (
+                section_span
+                for section_span in section_spans
+                if isinstance(section_span, dict)
+                and section_span.get("title") == "Requirements"
+            ),
+            None,
+        )
+        requirement_spans = [
+            item
+            for item in spans.get("requirements", [])
+            if isinstance(item, dict)
+            and isinstance(item.get("start_line"), int)
+            and isinstance(item.get("end_line"), int)
+        ]
+        if (
+            isinstance(requirement_section_span, dict)
+            and requirement_spans
+        ):
+            requirement_prefix = rebuilt_fragment(
+                "\n".join(
+                    content_lines[
+                        requirement_section_span["start_line"] :
+                        requirement_spans[0]["start_line"]
+                    ]
+                )
+            )
+            requirement_interstitials = [
+                rebuilt_fragment(
+                    "\n".join(
+                        content_lines[
+                            requirement_spans[index]["end_line"] :
+                            requirement_spans[index + 1][
+                                "start_line"
+                            ]
+                        ]
+                    )
+                )
+                for index in range(len(requirement_spans) - 1)
+            ]
+            requirement_suffix = rebuilt_fragment(
+                "\n".join(
+                    content_lines[
+                        requirement_spans[-1]["end_line"] :
+                        requirement_section_span["end_line"]
+                    ]
+                )
+            )
+        elif isinstance(requirement_section_span, dict):
+            requirement_prefix = rebuilt_fragment(
+                "\n".join(
+                    content_lines[
+                        requirement_section_span["start_line"] :
+                        requirement_section_span["end_line"]
+                    ]
+                )
+            )
+
+    return {
+        "title": parsed.get("title"),
+        "purpose": purpose,
+        "document_prefix": document_prefix,
+        "section_order": [
+            section["title"] for section in sections
+        ],
+        "non_requirement_sections": [
+            section_contract(section)
+            for section in sections
+            if section.get("title") != "Requirements"
+        ],
+        "extra_sections": [
+            section_contract(section)
+            for section in sections
+            if section.get("title") not in {"Purpose", "Requirements"}
+        ],
+        "requirements_prefix": requirement_prefix,
+        "requirements_suffix": requirement_suffix,
+        "requirements_interstitials": requirement_interstitials,
+    }
+
+
 def _cumulative_initial_requirement_states(
     roadmap: Dict[str, Any],
     touched_capabilities: Set[str],
 ) -> Tuple[
     Dict[str, Dict[str, Dict[str, Any]]],
+    Dict[str, Dict[str, Any]],
     Set[str],
     List[Dict[str, Any]],
 ]:
     states: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    spec_shells: Dict[str, Dict[str, Any]] = {}
     bound_capabilities: Set[str] = set()
     failures: List[Dict[str, Any]] = []
     capability_by_id = {
@@ -1485,6 +2572,22 @@ def _cumulative_initial_requirement_states(
             and capability_record.get("lifecycle") == "new"
         ):
             states[capability] = {}
+            seed_content = (
+                "# {capability} Specification\n\n"
+                "## Purpose\n\n"
+                "{purpose}\n\n"
+                "## Requirements\n"
+            ).format(
+                capability=capability,
+                purpose=str(
+                    capability_record.get("purpose", "")
+                ).strip(),
+            )
+            spec_shells[capability] = _parsed_spec_shell(
+                parse_main_spec(seed_content),
+                seed_content,
+                rebuilt=True,
+            )
             bound_capabilities.add(capability)
             continue
         if (
@@ -1638,8 +2741,11 @@ def _cumulative_initial_requirement_states(
             }
             for requirement in parsed["requirements"]
         }
+        spec_shells[capability] = _parsed_spec_shell(
+            parsed, snapshot_text, rebuilt=True
+        )
         bound_capabilities.add(capability)
-    return states, bound_capabilities, failures
+    return states, spec_shells, bound_capabilities, failures
 
 
 def _verify_cumulative_archived_sync(
@@ -1666,6 +2772,7 @@ def _verify_cumulative_archived_sync(
     }
     (
         states,
+        spec_shells,
         bound_capabilities,
         baseline_failures,
     ) = _cumulative_initial_requirement_states(
@@ -1932,15 +3039,74 @@ def _verify_cumulative_archived_sync(
                     ),
                 }
             )
-        main_by_name = {
-            requirement["name"]: requirement
-            for requirement in parsed_main["requirements"]
-        }
         exact_names_in_order = [
             requirement
             for requirement, expectation in expected.items()
             if expectation.get("state") == "exact"
         ]
+        actual_shell = _parsed_spec_shell(
+            parsed_main, main_text, rebuilt=True
+        )
+        expected_shell = copy.deepcopy(
+            spec_shells.get(capability, {})
+        )
+        expected_shell["requirements_interstitials"] = [
+            "\n"
+            for _ in range(max(0, len(exact_names_in_order) - 1))
+        ]
+        if exact_names_in_order and not expected_shell.get(
+            "requirements_suffix"
+        ):
+            expected_shell["requirements_suffix"] = "\n"
+        for field, code in (
+            ("title", "cumulative-main-spec-title-drift"),
+            ("purpose", "cumulative-main-spec-purpose-drift"),
+            (
+                "document_prefix",
+                "cumulative-main-spec-document-prefix-drift",
+            ),
+            (
+                "section_order",
+                "cumulative-main-spec-section-order-drift",
+            ),
+            (
+                "non_requirement_sections",
+                "cumulative-main-spec-extra-sections-drift",
+            ),
+            (
+                "requirements_prefix",
+                "cumulative-main-spec-requirements-prefix-drift",
+            ),
+            (
+                "requirements_suffix",
+                "cumulative-main-spec-requirements-suffix-drift",
+            ),
+            (
+                "requirements_interstitials",
+                "cumulative-main-spec-requirements-envelope-drift",
+            ),
+        ):
+            if actual_shell.get(field) == expected_shell.get(field):
+                continue
+            failures.append(
+                {
+                    "code": code,
+                    "change": last_change_by_capability.get(capability),
+                    "capability": capability,
+                    "path": main_relative,
+                    "field": field,
+                    "expected": expected_shell.get(field),
+                    "actual": actual_shell.get(field),
+                    "message": (
+                        "current main spec {} differs from the complete "
+                        "initial-shell plus archived-operation fold"
+                    ).format(field),
+                }
+            )
+        main_by_name = {
+            requirement["name"]: requirement
+            for requirement in parsed_main["requirements"]
+        }
         exact_names = set(exact_names_in_order)
         absent_names = {
             requirement
@@ -2019,6 +3185,479 @@ def _verify_cumulative_archived_sync(
                 }
             )
     return failures
+
+
+def _ordinary_dependency_scope(
+    dependency: Dict[str, Any],
+) -> str:
+    if dependency.get("type") == "behavior-baseline":
+        return "propose-time"
+    if dependency.get("gate") == "implemented":
+        return "apply-time"
+    return "propose-time"
+
+
+def _resolve_authoritative_ordinary_dependencies(
+    root: Path,
+    roadmap: Dict[str, Any],
+    change: Dict[str, Any],
+) -> Tuple[
+    Dict[str, Any],
+    List[Dict[str, Any]],
+    Set[str],
+    List[Tuple[Path, Dict[str, Any]]],
+    List[Dict[str, Any]],
+]:
+    """Materialize propose-time dependencies from real archive state.
+
+    A behavior baseline is satisfied by the stronger archived state and a
+    cumulative full-main fold.  ``artifacts-complete`` may instead bind one
+    stable active tree whose schema, required files, delta closure, and pinned
+    OpenSpec strict validation all pass.  Implementation outcomes remain
+    explicit apply-time preconditions; this resolver does not turn
+    repository-local assertions into implementation proof.
+    """
+
+    failures: List[Dict[str, Any]] = []
+    change_by_name = {
+        item.get("name"): item
+        for item in roadmap.get("changes", [])
+        if isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+    }
+    direct_dependencies = [
+        dependency
+        for dependency in change.get("depends_on", [])
+        if isinstance(dependency, dict)
+        and dependency.get("type") != "phase-gate"
+    ]
+    propose_direct = [
+        dependency
+        for dependency in direct_dependencies
+        if _ordinary_dependency_scope(dependency) == "propose-time"
+    ]
+    apply_preconditions = [
+        {
+            "change": dependency.get("change"),
+            "type": dependency.get("type"),
+            "gate": dependency.get("gate"),
+            "scope": "apply-time",
+            "status": "UNVERIFIED",
+            "rationale": dependency.get("rationale"),
+            "message": (
+                "implementation outcomes require external execution "
+                "evidence at apply time and are not self-certified by "
+                "this propose resolver"
+            ),
+        }
+        for dependency in direct_dependencies
+        if _ordinary_dependency_scope(dependency) == "apply-time"
+    ]
+
+    required_archives: Set[str] = set()
+    required_artifact_states: Set[str] = set()
+    visited_requirements: Set[Tuple[str, str]] = set()
+    pending = [
+        (dependency.get("change"), dependency.get("gate"))
+        for dependency in propose_direct
+        if isinstance(dependency.get("change"), str)
+    ]
+    while pending:
+        required_name, required_gate = pending.pop()
+        authority = (
+            "artifacts-complete"
+            if required_gate == "artifacts-complete"
+            else "archived"
+        )
+        requirement_key = (required_name, authority)
+        if requirement_key in visited_requirements:
+            continue
+        visited_requirements.add(requirement_key)
+        required_artifact_states.add(required_name)
+        if authority == "archived":
+            required_archives.add(required_name)
+        required_change = change_by_name.get(required_name)
+        if not isinstance(required_change, dict):
+            failures.append(
+                {
+                    "code": "ordinary-dependency-change-missing",
+                    "change": change.get("name"),
+                    "dependency": required_name,
+                    "message": (
+                        "ordinary dependency is absent from the "
+                        "canonical roadmap"
+                    ),
+                }
+            )
+            continue
+        for dependency in required_change.get("depends_on", []):
+            if (
+                isinstance(dependency, dict)
+                and dependency.get("type") != "phase-gate"
+                and _ordinary_dependency_scope(dependency)
+                == "propose-time"
+                and isinstance(dependency.get("change"), str)
+            ):
+                pending.append(
+                    (
+                        dependency["change"],
+                        dependency.get("gate"),
+                    )
+                )
+
+    ordered_changes = sorted(
+        (
+            (index, item)
+            for index, item in enumerate(roadmap.get("changes", []))
+            if isinstance(item, dict)
+            and item.get("name") != change.get("name")
+        ),
+        key=lambda pair: (
+            pair[1].get("order", 10**9),
+            pair[0],
+            pair[1].get("name", ""),
+        ),
+    )
+    archived_paths: Dict[str, Path] = {}
+    captured_archives: Dict[str, Dict[str, Any]] = {}
+    parsed_archives: Dict[
+        str, Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]
+    ] = {}
+    archive_records: List[Dict[str, Any]] = []
+    active_artifact_paths: Dict[str, Path] = {}
+    captured_active_artifacts: Dict[str, Dict[str, Any]] = {}
+    active_artifact_records: List[Dict[str, Any]] = []
+    for _, roadmap_change in ordered_changes:
+        archived_name = roadmap_change.get("name")
+        if not isinstance(archived_name, str):
+            continue
+        archived, archive_failures = _archived_change_directory(
+            root,
+            archived_name,
+            required=archived_name in required_archives,
+        )
+        for failure in archive_failures:
+            failure["dependency_scope"] = "ordinary"
+        failures.extend(archive_failures)
+        if (
+            archived is None
+            and archived_name in required_artifact_states
+            and archived_name not in required_archives
+        ):
+            active = (
+                root
+                / "openspec"
+                / "changes"
+                / archived_name
+            )
+            active_snapshot, active_failures = (
+                _safe_directory_snapshot(root, active)
+            )
+            for failure in active_failures:
+                failure["dependency_scope"] = "ordinary"
+                failure["change"] = archived_name
+            failures.extend(active_failures)
+            if active_snapshot is None:
+                continue
+            active_prefix = active.relative_to(root).as_posix()
+            failures.extend(
+                _verify_change_artifact_envelope(
+                    root,
+                    archived_name,
+                    active,
+                    active_snapshot,
+                    str(
+                        roadmap.get("openspec", {}).get(
+                            "schema", ""
+                        )
+                    ),
+                    closure_code=(
+                        "ordinary-artifacts-complete-closure"
+                    ),
+                    schema_code=(
+                        "ordinary-artifacts-schema-mismatch"
+                    ),
+                )
+            )
+            _, active_delta_failures = _verify_archived_delta(
+                root,
+                roadmap_change,
+                active,
+                archive_snapshot=active_snapshot,
+            )
+            for failure in active_delta_failures:
+                failure["dependency_scope"] = "ordinary"
+                failure["change"] = archived_name
+            failures.extend(active_delta_failures)
+            try:
+                active_validation = run_openspec_json(
+                    root,
+                    [
+                        "validate",
+                        archived_name,
+                        "--strict",
+                        "--json",
+                    ],
+                    str(
+                        roadmap.get("openspec", {}).get(
+                            "version", ""
+                        )
+                    ),
+                )
+            except OpenSpecExecutionError as error:
+                failures.append(
+                    {
+                        "code": (
+                            "ordinary-artifacts-strict-validation-failed"
+                        ),
+                        "change": archived_name,
+                        "message": str(error),
+                    }
+                )
+            else:
+                if active_validation["report"].get(
+                    "summary", {}
+                ).get("totals", {}).get("failed") != 0:
+                    failures.append(
+                        {
+                            "code": (
+                                "ordinary-artifacts-strict-validation-failed"
+                            ),
+                            "change": archived_name,
+                            "message": (
+                                "pinned OpenSpec strict validation "
+                                "rejected active dependency artifacts"
+                            ),
+                        }
+                    )
+            active_artifact_paths[archived_name] = active
+            captured_active_artifacts[
+                archived_name
+            ] = active_snapshot
+            active_artifact_records.append(
+                {
+                    "change": archived_name,
+                    "active_path": active_prefix,
+                    "tree_sha256": active_snapshot[
+                        "tree_sha256"
+                    ],
+                    "authority": "artifacts-complete",
+                }
+            )
+            continue
+        if archived is None:
+            continue
+        archive_snapshot, snapshot_failures = (
+            _safe_directory_snapshot(root, archived)
+        )
+        for failure in snapshot_failures:
+            failure["dependency_scope"] = "ordinary"
+            failure["change"] = archived_name
+        failures.extend(snapshot_failures)
+        if archive_snapshot is None:
+            continue
+        envelope_failures = _verify_change_artifact_envelope(
+            root,
+            archived_name,
+            archived,
+            archive_snapshot,
+            str(roadmap.get("openspec", {}).get("schema", "")),
+            closure_code="archived-artifact-closure",
+            schema_code="archived-artifact-schema-mismatch",
+        )
+        for failure in envelope_failures:
+            failure["dependency_scope"] = "ordinary"
+        failures.extend(envelope_failures)
+        parsed_delta, delta_failures = _verify_archived_delta(
+            root,
+            roadmap_change,
+            archived,
+            archive_snapshot=archive_snapshot,
+        )
+        for failure in delta_failures:
+            failure["dependency_scope"] = "ordinary"
+            failure["change"] = archived_name
+        failures.extend(delta_failures)
+        archived_paths[archived_name] = archived
+        captured_archives[archived_name] = archive_snapshot
+        parsed_archives[archived_name] = (
+            roadmap_change,
+            parsed_delta,
+        )
+        archive_records.append(
+            {
+                "change": archived_name,
+                "archive_path": str(archived.relative_to(root)),
+                "tree_sha256": archive_snapshot["tree_sha256"],
+                "required_by_target": (
+                    archived_name in required_archives
+                ),
+            }
+        )
+
+    archived_names = set(archived_paths)
+    authoritative_names = archived_names | set(
+        active_artifact_paths
+    )
+    for missing in sorted(required_archives - archived_names):
+        if not any(
+            failure.get("change") == missing
+            and failure.get("code") == "archive-directory-closure"
+            for failure in failures
+        ):
+            failures.append(
+                {
+                    "code": "ordinary-dependency-archive-missing",
+                    "change": change.get("name"),
+                    "dependency": missing,
+                    "message": (
+                        "propose-time ordinary dependency requires one "
+                        "authoritative dated archive"
+                    ),
+                }
+            )
+    for missing in sorted(
+        required_artifact_states - authoritative_names
+    ):
+        failures.append(
+            {
+                "code": "ordinary-dependency-authority-missing",
+                "change": change.get("name"),
+                "dependency": missing,
+                "message": (
+                    "propose-time ordinary dependency has neither "
+                    "content-addressed active artifacts nor a stronger "
+                    "archive"
+                ),
+            }
+        )
+    for archived_name, (
+        archived_change,
+        _,
+    ) in parsed_archives.items():
+        for dependency in archived_change.get("depends_on", []):
+            dependency_name = dependency.get("change")
+            if (
+                isinstance(dependency_name, str)
+                and (
+                    dependency.get("type") == "phase-gate"
+                    or _ordinary_dependency_scope(dependency)
+                    == "propose-time"
+                )
+                and dependency_name not in authoritative_names
+            ):
+                failures.append(
+                    {
+                        "code": (
+                            "ordinary-archive-dependency-closure"
+                        ),
+                        "change": archived_name,
+                        "dependency": dependency_name,
+                        "message": (
+                            "every dependency of a materialized archive "
+                            "must also have authoritative archived state"
+                        ),
+                    }
+                )
+
+    if parsed_archives:
+        cumulative_failures = _verify_cumulative_archived_sync(
+            root,
+            roadmap,
+            [
+                parsed_archives[roadmap_change["name"]]
+                for _, roadmap_change in ordered_changes
+                if roadmap_change.get("name") in parsed_archives
+            ],
+        )
+        for failure in cumulative_failures:
+            failure["dependency_scope"] = "ordinary"
+        failures.extend(cumulative_failures)
+
+    verified_lineage_capabilities: Set[str] = set()
+    target_order = change.get("order")
+    for impact in change.get("capability_impacts", []):
+        capability = impact.get("capability")
+        if not isinstance(capability, str):
+            continue
+        prior_touch_names = {
+            prior_change.get("name")
+            for prior_change in roadmap.get("changes", [])
+            if isinstance(prior_change, dict)
+            and isinstance(prior_change.get("order"), int)
+            and isinstance(target_order, int)
+            and prior_change["order"] < target_order
+            and any(
+                isinstance(prior_impact, dict)
+                and prior_impact.get("capability") == capability
+                for prior_impact in prior_change.get(
+                    "capability_impacts", []
+                )
+            )
+        }
+        if prior_touch_names and prior_touch_names.issubset(
+            archived_names
+        ):
+            verified_lineage_capabilities.add(capability)
+
+    direct_snapshot = []
+    archive_by_name = {
+        item["change"]: item for item in archive_records
+    }
+    active_by_name = {
+        item["change"]: item
+        for item in active_artifact_records
+    }
+    for dependency in direct_dependencies:
+        dependency_name = dependency.get("change")
+        scope = _ordinary_dependency_scope(dependency)
+        direct_snapshot.append(
+            {
+                "change": dependency_name,
+                "type": dependency.get("type"),
+                "gate": dependency.get("gate"),
+                "scope": scope,
+                "status": (
+                    "PASS"
+                    if scope == "propose-time"
+                    and dependency_name in authoritative_names
+                    else "DEFERRED_TO_APPLY"
+                    if scope == "apply-time"
+                    else "FAIL"
+                ),
+                "archive": archive_by_name.get(dependency_name),
+                "active_artifacts": active_by_name.get(
+                    dependency_name
+                ),
+            }
+        )
+    snapshot = {
+        "direct_dependencies": direct_snapshot,
+        "authoritative_archives": archive_records,
+        "authoritative_active_artifacts": (
+            active_artifact_records
+        ),
+        "verified_lineage_capabilities": sorted(
+            verified_lineage_capabilities
+        ),
+    }
+    revision_snapshots = [
+        (archived_paths[name], captured_archives[name])
+        for name in sorted(captured_archives)
+    ] + [
+        (
+            active_artifact_paths[name],
+            captured_active_artifacts[name],
+        )
+        for name in sorted(captured_active_artifacts)
+    ]
+    return (
+        snapshot,
+        apply_preconditions,
+        verified_lineage_capabilities,
+        revision_snapshots,
+        failures,
+    )
 
 
 def _resolve_authoritative_phase_gates(
@@ -2247,6 +3886,9 @@ def _resolve_authoritative_phase_gates(
         parsed_archives: Dict[
             str, Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]
         ] = {}
+        archive_snapshots: Dict[
+            str, Tuple[Path, Dict[str, Any]]
+        ] = {}
         archive_records = []
         for _, roadmap_change in roadmap_changes:
             archived_change = roadmap_change["name"]
@@ -2261,8 +3903,38 @@ def _resolve_authoritative_phase_gates(
             if archived is None:
                 continue
             archived_by_change[archived_change] = archived
+            archive_snapshot, tree_failures = (
+                _safe_directory_snapshot(root, archived)
+            )
+            for failure in tree_failures:
+                failure["stage_gate_id"] = gate_id
+                failure["change"] = archived_change
+            failures.extend(tree_failures)
+            if archive_snapshot is None:
+                continue
+            archive_snapshots[archived_change] = (
+                archived,
+                archive_snapshot,
+            )
+            envelope_failures = _verify_change_artifact_envelope(
+                root,
+                archived_change,
+                archived,
+                archive_snapshot,
+                str(
+                    roadmap.get("openspec", {}).get("schema", "")
+                ),
+                closure_code="archived-artifact-closure",
+                schema_code="archived-artifact-schema-mismatch",
+            )
+            for failure in envelope_failures:
+                failure["stage_gate_id"] = gate_id
+            failures.extend(envelope_failures)
             parsed_delta, sync_failures = _verify_archived_delta(
-                root, roadmap_change, archived
+                root,
+                roadmap_change,
+                archived,
+                archive_snapshot=archive_snapshot,
             )
             for failure in sync_failures:
                 failure["stage_gate_id"] = gate_id
@@ -2271,21 +3943,13 @@ def _resolve_authoritative_phase_gates(
                 roadmap_change,
                 parsed_delta,
             )
-            tree_sha, tree_failures = _safe_directory_digest(
-                root, archived
+            archive_records.append(
+                {
+                    "change": archived_change,
+                    "archive_path": str(archived.relative_to(root)),
+                    "tree_sha256": archive_snapshot["tree_sha256"],
+                }
             )
-            for failure in tree_failures:
-                failure["stage_gate_id"] = gate_id
-                failure["change"] = archived_change
-            failures.extend(tree_failures)
-            if tree_sha is not None:
-                archive_records.append(
-                    {
-                        "change": archived_change,
-                        "archive_path": str(archived.relative_to(root)),
-                        "tree_sha256": tree_sha,
-                    }
-                )
 
         archived_names = set(archived_by_change)
         for archived_change, (
@@ -2570,6 +4234,44 @@ def _resolve_authoritative_phase_gates(
                     "verified_checks": check_ids,
                 }
             )
+        for archived_change, (
+            archived,
+            captured_snapshot,
+        ) in archive_snapshots.items():
+            terminal_snapshot, terminal_failures = (
+                _safe_directory_snapshot(root, archived)
+            )
+            for failure in terminal_failures:
+                failure["stage_gate_id"] = gate_id
+                failure["change"] = archived_change
+            failures.extend(terminal_failures)
+            if (
+                terminal_snapshot is not None
+                and (
+                    terminal_snapshot.get("tree_sha256")
+                    != captured_snapshot.get("tree_sha256")
+                    or terminal_snapshot.get("revision_sha256")
+                    != captured_snapshot.get("revision_sha256")
+                )
+            ):
+                failures.append(
+                    {
+                        "code": "archive-terminal-revision-drift",
+                        "stage_gate_id": gate_id,
+                        "change": archived_change,
+                        "path": str(archived.relative_to(root)),
+                        "expected_tree_sha256": captured_snapshot.get(
+                            "tree_sha256"
+                        ),
+                        "actual_tree_sha256": terminal_snapshot.get(
+                            "tree_sha256"
+                        ),
+                        "message": (
+                            "archive tree changed after its authoritative "
+                            "byte snapshot was verified"
+                        ),
+                    }
+                )
         snapshots.append(
             {
                 "stage_gate_id": gate_id,
@@ -3073,6 +4775,7 @@ def resolve(
     bootstrap_forward_test: bool = False,
     gate_trust_policy_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    root = root.resolve()
     change = next(
         (
             item
@@ -3097,7 +4800,7 @@ def resolve(
             "warnings": source_index.get("warnings", []),
         }
 
-    current_documents, failures = _fresh_index(root.resolve(), source_index)
+    current_documents, failures = _fresh_index(root, source_index)
     if failures:
         return {
             "ok": False,
@@ -3111,7 +4814,7 @@ def resolve(
         []
         if bootstrap_forward_test
         else _target_archive_precondition(
-            root.resolve(), change_name
+            root, change_name
         )
     )
     if target_state_failures:
@@ -3127,7 +4830,7 @@ def resolve(
         ([], [])
         if bootstrap_forward_test
         else _resolve_authoritative_phase_gates(
-            root.resolve(),
+            root,
             roadmap,
             change,
             gate_states,
@@ -3144,8 +4847,49 @@ def resolve(
             "warnings": source_index.get("warnings", []),
         }
 
+    (
+        ordinary_dependency_snapshot,
+        apply_preconditions,
+        verified_lineage_capabilities,
+        ordinary_archive_revisions,
+        ordinary_dependency_failures,
+    ) = (
+        (
+            {
+                "direct_dependencies": [],
+                "authoritative_archives": [],
+                "verified_lineage_capabilities": [],
+            },
+            [],
+            set(),
+            [],
+            [],
+        )
+        if bootstrap_forward_test
+        else _resolve_authoritative_ordinary_dependencies(
+            root, roadmap, change
+        )
+    )
+    if ordinary_dependency_failures:
+        return {
+            "ok": False,
+            "error_type": (
+                "ordinary_dependency_precondition_failure"
+            ),
+            "change": change_name,
+            "failures": ordinary_dependency_failures,
+            "ordinary_dependency_snapshot": (
+                ordinary_dependency_snapshot
+            ),
+            "phase_gate_snapshot": phase_gate_snapshot,
+            "warnings": source_index.get("warnings", []),
+        }
+
     main_specs_snapshot, main_specs_failures = _resolve_main_specs(
-        root.resolve(), roadmap, change
+        root,
+        roadmap,
+        change,
+        verified_lineage_capabilities,
     )
     if main_specs_failures:
         return {
@@ -3155,6 +4899,28 @@ def resolve(
             "failures": main_specs_failures,
             "main_specs_snapshot": main_specs_snapshot,
             "phase_gate_snapshot": phase_gate_snapshot,
+            "warnings": source_index.get("warnings", []),
+        }
+    root_spec_failures = (
+        []
+        if bootstrap_forward_test
+        or _has_applicable_stage_gate(roadmap, change)
+        else _authoritative_spec_validation_failures(
+            root, roadmap
+        )
+    )
+    if root_spec_failures:
+        return {
+            "ok": False,
+            "error_type": (
+                "authoritative_spec_validation_failure"
+            ),
+            "change": change_name,
+            "failures": root_spec_failures,
+            "main_specs_snapshot": main_specs_snapshot,
+            "ordinary_dependency_snapshot": (
+                ordinary_dependency_snapshot
+            ),
             "warnings": source_index.get("warnings", []),
         }
 
@@ -3167,6 +4933,7 @@ def resolve(
             indexed_sections[section["section_id"]] = (document, section)
 
     brief = change["artifact_brief"]
+    packet_resolution_failures: List[Dict[str, Any]] = []
     proposal = {
         "directives": brief["proposal"].get("must_state", []),
         "source_contract": _resolve_source_contract(
@@ -3175,6 +4942,7 @@ def resolve(
             indexed_documents,
             indexed_sections,
             current_documents,
+            packet_resolution_failures,
         ),
     }
     specs: List[Dict[str, Any]] = []
@@ -3188,6 +4956,7 @@ def resolve(
                 indexed_documents,
                 indexed_sections,
                 current_documents,
+                packet_resolution_failures,
             )
             seed_copy.pop("source_refs", None)
             seeds.append(seed_copy)
@@ -3201,6 +4970,7 @@ def resolve(
                     indexed_documents,
                     indexed_sections,
                     current_documents,
+                    packet_resolution_failures,
                 ),
             }
         )
@@ -3212,6 +4982,7 @@ def resolve(
             indexed_documents,
             indexed_sections,
             current_documents,
+            packet_resolution_failures,
         ),
     }
     tasks = {
@@ -3222,8 +4993,138 @@ def resolve(
             indexed_documents,
             indexed_sections,
             current_documents,
+            packet_resolution_failures,
         ),
+        "apply_preconditions": copy.deepcopy(apply_preconditions),
     }
+    if packet_resolution_failures:
+        return {
+            "ok": False,
+            "error_type": "source_materialization_failure",
+            "change": change_name,
+            "failures": packet_resolution_failures,
+            "warnings": source_index.get("warnings", []),
+        }
+    terminal_failures: List[Dict[str, Any]] = []
+    if not bootstrap_forward_test:
+        if not _has_applicable_stage_gate(roadmap, change):
+            terminal_failures.extend(
+                _authoritative_spec_validation_failures(
+                    root, roadmap
+                )
+            )
+    if (
+        not bootstrap_forward_test
+        and (
+            ordinary_dependency_snapshot.get(
+                "authoritative_archives"
+            )
+            or ordinary_dependency_snapshot.get(
+                "authoritative_active_artifacts"
+            )
+        )
+    ):
+        (
+            terminal_ordinary_snapshot,
+            _,
+            _,
+            _,
+            terminal_ordinary_failures,
+        ) = _resolve_authoritative_ordinary_dependencies(
+            root, roadmap, change
+        )
+        terminal_failures.extend(terminal_ordinary_failures)
+        if (
+            not terminal_ordinary_failures
+            and terminal_ordinary_snapshot
+            != ordinary_dependency_snapshot
+        ):
+            terminal_failures.append(
+                {
+                    "code": (
+                        "ordinary-dependency-terminal-state-drift"
+                    ),
+                    "message": (
+                        "ordinary dependency authority changed during "
+                        "packet resolution"
+                    ),
+                }
+            )
+    if not bootstrap_forward_test and phase_gate_snapshot:
+        (
+            terminal_phase_snapshot,
+            terminal_phase_failures,
+        ) = _resolve_authoritative_phase_gates(
+            root,
+            roadmap,
+            change,
+            gate_states,
+            gate_trust_policy_path,
+        )
+        terminal_failures.extend(terminal_phase_failures)
+        if (
+            not terminal_phase_failures
+            and terminal_phase_snapshot != phase_gate_snapshot
+        ):
+            terminal_failures.append(
+                {
+                    "code": "phase-gate-terminal-state-drift",
+                    "message": (
+                        "phase-gate archive/receipt authority changed "
+                        "during packet resolution"
+                    ),
+                }
+            )
+    terminal_failures.extend(
+        _terminal_archive_snapshot_failures(
+            root, ordinary_archive_revisions
+        )
+    )
+    terminal_failures.extend(
+        _terminal_main_spec_snapshot_failures(
+            root, main_specs_snapshot
+        )
+    )
+    terminal_failures.extend(
+        _terminal_source_snapshot_failures(
+            root, source_index, current_documents
+        )
+    )
+    if not bootstrap_forward_test:
+        for failure in _target_archive_precondition(
+            root, change_name
+        ):
+            terminal_failures.append(
+                {
+                    **failure,
+                    "code": (
+                        "target-terminal-archive-state-drift"
+                        if failure.get("code")
+                        == "target-change-already-archived"
+                        else failure.get("code")
+                    ),
+                }
+            )
+    if terminal_failures:
+        return {
+            "ok": False,
+            "error_type": "terminal_revision_failure",
+            "change": change_name,
+            "failures": terminal_failures,
+            "ordinary_dependency_snapshot": (
+                ordinary_dependency_snapshot
+            ),
+            "phase_gate_snapshot": phase_gate_snapshot,
+            "warnings": source_index.get("warnings", []),
+        }
+    public_main_specs_snapshot = [
+        {
+            key: value
+            for key, value in snapshot.items()
+            if not key.startswith("_")
+        }
+        for snapshot in main_specs_snapshot
+    ]
     if bootstrap_forward_test:
         return {
             "ok": True,
@@ -3234,7 +5135,7 @@ def resolve(
             "intent": change["intent"],
             "source_set_digest": source_index["source_set_digest"],
             "warnings": source_index.get("warnings", []),
-            "main_specs_snapshot": main_specs_snapshot,
+            "main_specs_snapshot": public_main_specs_snapshot,
             "phase_gate_snapshot": [],
             "dependency_gates": change["depends_on"],
             "capability_impacts": change["capability_impacts"],
@@ -3324,7 +5225,7 @@ def resolve(
             )
     snapshots_by_capability = {
         snapshot["capability"]: snapshot
-        for snapshot in main_specs_snapshot
+        for snapshot in public_main_specs_snapshot
     }
     purpose_seeds = {
         capability["id"]: capability["purpose"]
@@ -3427,12 +5328,17 @@ def resolve(
         "kind": "resolved-change-packet",
         "mode": "propose",
         "propose_eligible": True,
+        "apply_eligible": not apply_preconditions,
+        "apply_preconditions": apply_preconditions,
         "change": change_name,
         "intent": change["intent"],
         "source_set_digest": source_index["source_set_digest"],
         "warnings": source_index.get("warnings", []),
-        "main_specs_snapshot": main_specs_snapshot,
+        "main_specs_snapshot": public_main_specs_snapshot,
         "phase_gate_snapshot": phase_gate_snapshot,
+        "ordinary_dependency_snapshot": (
+            ordinary_dependency_snapshot
+        ),
         "dependency_gates": change["depends_on"],
         "capability_impacts": change["capability_impacts"],
         "operation_handoffs": operation_handoffs,
@@ -3508,24 +5414,72 @@ def _source_contract_markdown(contract: Dict[str, Any]) -> List[str]:
 def as_markdown(payload: Dict[str, Any]) -> str:
     if not payload.get("ok"):
         error_type = payload.get("error_type")
-        is_source_freshness = error_type == "freshness_failure"
-        is_phase_gate = error_type == "phase_gate_precondition_failure"
-        lines = [
-            "# {}".format(
-                "Phase Gate Precondition Failure"
-                if is_phase_gate
-                else "Freshness Failure"
-                if is_source_freshness
-                else "Main Specs Precondition Failure"
+        failure_contracts = {
+            "freshness_failure": (
+                "Source Freshness Failure",
+                (
+                    "The packet is stale. Stop and regenerate the "
+                    "source index and roadmap."
+                ),
             ),
-            "",
+            "source_materialization_failure": (
+                "Source Materialization Failure",
+                (
+                    "Pinned excerpts do not match their source "
+                    "bindings. Stop before propose."
+                ),
+            ),
+            "phase_gate_precondition_failure": (
+                "Phase Gate Precondition Failure",
+                (
+                    "The delivery-stage milestone lacks authoritative "
+                    "archive/outcome receipts. Stop before propose."
+                ),
+            ),
+            "ordinary_dependency_precondition_failure": (
+                "Ordinary Dependency Precondition Failure",
+                (
+                    "A propose-time dependency lacks content-addressed "
+                    "authority. Materialize the required artifacts or "
+                    "archive before propose."
+                ),
+            ),
+            "target_state_precondition_failure": (
+                "Target State Precondition Failure",
+                (
+                    "The target change archive state conflicts with an "
+                    "ordinary propose. Stop and select a current target."
+                ),
+            ),
+            "terminal_revision_failure": (
+                "Terminal Revision Failure",
+                (
+                    "Source, main-spec, archive, or target state changed "
+                    "during resolution. Discard this packet and rerun."
+                ),
+            ),
+            "authoritative_spec_validation_failure": (
+                "Authoritative Spec Validation Failure",
+                (
+                    "Pinned OpenSpec strict validation rejected current "
+                    "main specs. Repair or replan before propose."
+                ),
+            ),
+        }
+        heading, guidance = failure_contracts.get(
+            error_type,
             (
-                "The delivery-stage milestone lacks authoritative archive/outcome receipts. Stop before propose and refresh every required archived-change receipt."
-                if is_phase_gate
-                else "The packet is stale. Stop and regenerate the source index and roadmap."
-                if is_source_freshness
-                else "The live main specs do not match this capability impact. Stop and replan before propose."
+                "Main Specs Precondition Failure",
+                (
+                    "The live main specs do not match this capability "
+                    "impact. Stop and replan before propose."
+                ),
             ),
+        )
+        lines = [
+            "# {}".format(heading),
+            "",
+            guidance,
             "",
         ]
         for failure in payload.get("failures", []):
@@ -3697,6 +5651,56 @@ def as_markdown(payload: Dict[str, Any]) -> str:
             )
     else:
         lines.append("- No phase gate applies to this change.")
+    ordinary = payload.get("ordinary_dependency_snapshot", {})
+    direct_dependencies = ordinary.get("direct_dependencies", [])
+    lines.extend(
+        [
+            "",
+            "## Ordinary propose-time dependencies",
+            "",
+        ]
+    )
+    propose_dependencies = [
+        dependency
+        for dependency in direct_dependencies
+        if dependency.get("scope") == "propose-time"
+    ]
+    if propose_dependencies:
+        for dependency in propose_dependencies:
+            authority = (
+                dependency.get("archive")
+                or dependency.get("active_artifacts")
+                or {}
+            )
+            lines.append(
+                "- `{change}` / `{type}` / `{gate}`: **{status}**"
+                " (authority `{authority}`)".format(
+                    change=dependency.get("change"),
+                    type=dependency.get("type"),
+                    gate=dependency.get("gate"),
+                    status=dependency.get("status"),
+                    authority=(
+                        authority.get("tree_sha256")
+                        or "missing"
+                    ),
+                )
+            )
+    else:
+        lines.append("- No ordinary propose-time dependency applies.")
+    lines.extend(["", "## Apply-time preconditions", ""])
+    lines.append(
+        "- Apply eligible: **{}**".format(
+            str(payload.get("apply_eligible", False)).lower()
+        )
+    )
+    if payload.get("apply_preconditions"):
+        for dependency in payload["apply_preconditions"]:
+            lines.append(
+                "- `{change}` / `{type}` / `{gate}`: **{status}** — "
+                "{message}".format(**dependency)
+            )
+    else:
+        lines.append("- None.")
     lines.extend(
         [
         "",
@@ -3858,6 +5862,17 @@ def as_markdown(payload: Dict[str, Any]) -> str:
     tasks = payload["artifacts"]["tasks"]
     lines.extend(["## 4. Task directives", ""])
     lines.extend(["- {}".format(item) for item in tasks["directives"]] or ["- None"])
+    lines.extend(["", "### Apply blockers", ""])
+    if tasks.get("apply_preconditions"):
+        for dependency in tasks["apply_preconditions"]:
+            lines.append(
+                "- [ ] Verify `{change}` reaches `{gate}` through "
+                "external apply-time evidence ({type}).".format(
+                    **dependency
+                )
+            )
+    else:
+        lines.append("- None.")
     lines.extend(["", "## 4. Task source contract", ""])
     lines.extend(_source_contract_markdown(tasks["source_contract"]))
     lines.extend(
@@ -3865,7 +5880,16 @@ def as_markdown(payload: Dict[str, Any]) -> str:
             "## Next action",
             "",
             "Invoke `$openspec-propose` using the exact change and capability mapping above.",
-            "After generation, run strict OpenSpec validation and compare every artifact with these sources.",
+            (
+                "After generation, run strict OpenSpec validation and "
+                "compare every artifact with these sources."
+            ),
+            (
+                "Do not apply the change until every apply-time "
+                "precondition above is externally verified."
+                if payload.get("apply_preconditions")
+                else "No deferred apply-time dependency remains."
+            ),
             "",
         ]
     )

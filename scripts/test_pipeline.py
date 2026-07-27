@@ -357,6 +357,115 @@ Historical reference: `docs/old-source.md`.
         )
         return snapshot
 
+    def _materialize_base_archive(
+        self,
+        roadmap,
+        *,
+        behavior: str = (
+            "The system SHALL expose the documented outcome."
+        ),
+    ) -> Path:
+        capability = "example-behavior"
+        change_name = "add-example-behavior"
+        scenarios = (
+            "#### Scenario: A valid use succeeds\n\n"
+            "- **WHEN** the scenario is exercised\n"
+            "- **THEN** the normative behavior is observed\n\n"
+            "#### Scenario: An invalid use is rejected\n\n"
+            "- **WHEN** the scenario is exercised\n"
+            "- **THEN** the normative behavior is observed\n"
+        )
+        requirement = (
+            "### Requirement: Expose the example\n\n"
+            "{}\n\n{}".format(behavior, scenarios)
+        )
+        archive = (
+            self.root
+            / "openspec"
+            / "changes"
+            / "archive"
+            / "2026-07-27-add-example-behavior"
+        )
+        delta_path = (
+            archive / "specs" / capability / "spec.md"
+        )
+        delta_path.parent.mkdir(parents=True, exist_ok=True)
+        delta_path.write_text(
+            "## ADDED Requirements\n\n{}".format(requirement),
+            encoding="utf-8",
+        )
+        (archive / ".openspec.yaml").write_text(
+            "schema: {}\n".format(
+                roadmap["openspec"]["schema"]
+            ),
+            encoding="utf-8",
+        )
+        for filename, content in (
+            (
+                "proposal.md",
+                "# Proposal\n\nDeliver the source-backed example.\n",
+            ),
+            (
+                "design.md",
+                "# Design\n\nPreserve the declared behavior contract.\n",
+            ),
+            (
+                "tasks.md",
+                "# Tasks\n\n- [x] Implement and verify the behavior.\n",
+            ),
+        ):
+            (archive / filename).write_text(
+                content, encoding="utf-8"
+            )
+        main = (
+            self.root
+            / "openspec"
+            / "specs"
+            / capability
+            / "spec.md"
+        )
+        main.parent.mkdir(parents=True, exist_ok=True)
+        purpose = next(
+            item["purpose"]
+            for item in roadmap["capabilities"]
+            if item["id"] == capability
+        )
+        main.write_text(
+            "# {} Specification\n\n"
+            "## Purpose\n\n{}\n\n"
+            "## Requirements\n\n{}".format(
+                capability, purpose, requirement
+            ),
+            encoding="utf-8",
+        )
+        return archive
+
+    def _same_stage_overlay_roadmap(self):
+        roadmap = copy.deepcopy(self.roadmap)
+        target = self._append_modified_overlay(
+            roadmap,
+            name="refine-example-behavior",
+            order=2,
+            stage="p0",
+            depends_on=[
+                {
+                    "change": "add-example-behavior",
+                    "type": "behavior-baseline",
+                    "gate": "archived",
+                    "rationale": (
+                        "The refinement requires the archived baseline."
+                    ),
+                }
+            ],
+            behavior=(
+                "The system SHALL expose the refined source-backed "
+                "example behavior."
+            ),
+        )
+        roadmap["milestones"][0]["changes"].append(target)
+        self._refresh_selection(roadmap)
+        return roadmap, target
+
     def _refresh_selection(self, roadmap) -> None:
         for change in roadmap["changes"]:
             seeds_by_capability = {
@@ -2439,6 +2548,565 @@ print(json.dumps({
             payload["error_type"], "main_specs_precondition_failure"
         )
 
+    def test_same_stage_behavior_dependency_requires_exact_archive(
+        self,
+    ) -> None:
+        roadmap, target = self._same_stage_overlay_roadmap()
+        main = (
+            self.root
+            / "openspec"
+            / "specs"
+            / "example-behavior"
+            / "spec.md"
+        )
+        main.parent.mkdir(parents=True, exist_ok=True)
+        fabricated = (
+            "# example-behavior Specification\n\n"
+            "## Purpose\n\n"
+            "Expose one observable and testable example behavior.\n\n"
+            "## Requirements\n\n"
+            "### Requirement: Expose the example\n\n"
+            "The system SHALL expose a fabricated baseline.\n\n"
+            "#### Scenario: Fabricated baseline\n\n"
+            "- **WHEN** the behavior is requested\n"
+            "- **THEN** the fabricated result is returned\n"
+        )
+        main.write_text(fabricated, encoding="utf-8")
+        missing = resolve(
+            self.root, roadmap, self.index, target
+        )
+        self.assertFalse(missing["ok"], missing)
+        self.assertEqual(
+            missing["error_type"],
+            "ordinary_dependency_precondition_failure",
+        )
+
+        archive = self._materialize_base_archive(roadmap)
+        for filename in (
+            ".openspec.yaml",
+            "proposal.md",
+            "design.md",
+            "tasks.md",
+        ):
+            (archive / filename).unlink()
+        minimal_archive = resolve(
+            self.root, roadmap, self.index, target
+        )
+        self.assertFalse(minimal_archive["ok"], minimal_archive)
+        self.assertIn(
+            "archived-artifact-closure",
+            {
+                failure["code"]
+                for failure in minimal_archive["failures"]
+            },
+            minimal_archive,
+        )
+
+        shutil.rmtree(archive)
+        archive = self._materialize_base_archive(roadmap)
+        delta = (
+            archive
+            / "specs"
+            / "example-behavior"
+            / "spec.md"
+        )
+        delta.write_text(
+            delta.read_text(encoding="utf-8").replace(
+                "Expose the example", "Wrong requirement"
+            ),
+            encoding="utf-8",
+        )
+        wrong = resolve(self.root, roadmap, self.index, target)
+        self.assertFalse(wrong["ok"], wrong)
+        self.assertEqual(
+            wrong["error_type"],
+            "ordinary_dependency_precondition_failure",
+        )
+        self.assertIn(
+            "archived-delta-operation-mismatch",
+            {failure["code"] for failure in wrong["failures"]},
+            wrong,
+        )
+
+        shutil.rmtree(archive)
+        self._materialize_base_archive(roadmap)
+        legal = resolve(self.root, roadmap, self.index, target)
+        self.assertTrue(legal["ok"], legal)
+        dependency = legal["ordinary_dependency_snapshot"][
+            "direct_dependencies"
+        ][0]
+        self.assertEqual(dependency["status"], "PASS")
+        self.assertEqual(dependency["scope"], "propose-time")
+
+    def test_dependency_scopes_surface_apply_blockers(self) -> None:
+        implemented = [
+            {
+                "change": "implementation-{}".format(index),
+                "type": "implementation",
+                "gate": "implemented",
+            }
+            for index in range(20)
+        ]
+        behaviors = [
+            {
+                "change": "behavior-{}".format(index),
+                "type": "behavior-baseline",
+                "gate": "specs-synced",
+            }
+            for index in range(8)
+        ]
+        phases = [
+            {
+                "change": "phase-{}".format(index),
+                "type": "phase-gate",
+                "gate": "outcome-verified",
+            }
+            for index in range(4)
+        ]
+        self.assertEqual(
+            sum(
+                resolve_packet_module._ordinary_dependency_scope(
+                    dependency
+                )
+                == "apply-time"
+                for dependency in implemented
+            ),
+            20,
+        )
+        self.assertEqual(
+            sum(
+                resolve_packet_module._ordinary_dependency_scope(
+                    dependency
+                )
+                == "propose-time"
+                for dependency in behaviors
+            ),
+            8,
+        )
+        self.assertTrue(
+            all(
+                dependency["type"] == "phase-gate"
+                for dependency in phases
+            )
+        )
+
+        roadmap = copy.deepcopy(self.roadmap)
+        target = self._add_p1_change(roadmap)
+        target_change = next(
+            item
+            for item in roadmap["changes"]
+            if item["name"] == target
+        )
+        target_change["stage"] = "p0"
+        target_change["depends_on"] = [
+            {
+                "change": "add-example-behavior",
+                "type": "implementation",
+                "gate": "implemented",
+                "rationale": (
+                    "The generated contract is consumed during apply."
+                ),
+            }
+        ]
+        roadmap["stage_gates"] = []
+        roadmap["milestones"] = [roadmap["milestones"][0]]
+        roadmap["milestones"][0]["changes"].append(target)
+        self._refresh_selection(roadmap)
+        payload = resolve(self.root, roadmap, self.index, target)
+        self.assertTrue(payload["ok"], payload)
+        self.assertTrue(payload["propose_eligible"])
+        self.assertFalse(payload["apply_eligible"])
+        self.assertEqual(
+            payload["apply_preconditions"][0]["status"],
+            "UNVERIFIED",
+        )
+        self.assertEqual(
+            payload["artifacts"]["tasks"]["apply_preconditions"],
+            payload["apply_preconditions"],
+        )
+        rendered = as_markdown(payload)
+        self.assertIn("## Apply-time preconditions", rendered)
+        self.assertIn("### Apply blockers", rendered)
+
+    def test_artifacts_complete_binds_active_tree_and_strict_cli(
+        self,
+    ) -> None:
+        roadmap = copy.deepcopy(self.roadmap)
+        target = self._add_p1_change(roadmap)
+        target_change = next(
+            item
+            for item in roadmap["changes"]
+            if item["name"] == target
+        )
+        target_change["stage"] = "p0"
+        target_change["depends_on"] = [
+            {
+                "change": "add-example-behavior",
+                "type": "decision",
+                "gate": "artifacts-complete",
+                "rationale": (
+                    "The later proposal consumes the completed design "
+                    "artifacts."
+                ),
+            }
+        ]
+        roadmap["stage_gates"] = []
+        roadmap["milestones"] = [roadmap["milestones"][0]]
+        roadmap["milestones"][0]["changes"].append(target)
+        self._refresh_selection(roadmap)
+
+        forward = next(
+            entry
+            for entry in roadmap["selection_evidence"][
+                "forward_tests"
+            ]
+            if entry["phase"] == "revised-expansion"
+            and entry["change"] == "add-example-behavior"
+        )
+        for artifact in forward["artifacts"]:
+            path = self.root / artifact["path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(artifact["content"], encoding="utf-8")
+
+        valid = resolve(self.root, roadmap, self.index, target)
+        self.assertTrue(valid["ok"], valid)
+        dependency = valid["ordinary_dependency_snapshot"][
+            "direct_dependencies"
+        ][0]
+        self.assertEqual(dependency["status"], "PASS")
+        self.assertIsNotNone(dependency["active_artifacts"])
+
+        tasks_path = (
+            self.root
+            / "openspec"
+            / "changes"
+            / "add-example-behavior"
+            / "tasks.md"
+        )
+        tasks_content = tasks_path.read_text(encoding="utf-8")
+        tasks_path.unlink()
+        missing = resolve(self.root, roadmap, self.index, target)
+        self.assertFalse(missing["ok"], missing)
+        self.assertIn(
+            "ordinary-artifacts-complete-closure",
+            {failure["code"] for failure in missing["failures"]},
+            missing,
+        )
+
+        tasks_path.write_text(tasks_content, encoding="utf-8")
+        delta_path = (
+            self.root
+            / "openspec"
+            / "changes"
+            / "add-example-behavior"
+            / "specs"
+            / "example-behavior"
+            / "spec.md"
+        )
+        delta_path.write_text(
+            "## ADDED Requirements\n\n"
+            "### Requirement: Expose the example\n\n"
+            "This prose has neither a normative keyword nor a Scenario.\n",
+            encoding="utf-8",
+        )
+        strict_invalid = resolve(
+            self.root, roadmap, self.index, target
+        )
+        self.assertFalse(strict_invalid["ok"], strict_invalid)
+        self.assertIn(
+            "ordinary-artifacts-strict-validation-failed",
+            {
+                failure["code"]
+                for failure in strict_invalid["failures"]
+            },
+            strict_invalid,
+        )
+
+    def test_source_terminal_fence_rejects_post_freshness_swap(
+        self,
+    ) -> None:
+        original_fresh_index = resolve_packet_module._fresh_index
+
+        def fresh_then_swap(*args, **kwargs):
+            result = original_fresh_index(*args, **kwargs)
+            self.source.write_text(
+                self.source.read_text(encoding="utf-8").replace(
+                    "observable example behavior",
+                    "swapped behavior after freshness",
+                ),
+                encoding="utf-8",
+            )
+            return result
+
+        with mock.patch.object(
+            resolve_packet_module,
+            "_fresh_index",
+            side_effect=fresh_then_swap,
+        ):
+            payload = resolve(
+                self.root,
+                self.roadmap,
+                self.index,
+                "add-example-behavior",
+            )
+        self.assertFalse(payload["ok"], payload)
+        self.assertEqual(
+            payload["error_type"], "terminal_revision_failure"
+        )
+        self.assertIn(
+            "source-terminal-revision-drift",
+            {failure["code"] for failure in payload["failures"]},
+            payload,
+        )
+
+    def test_main_and_target_terminal_fences_reject_late_swaps(
+        self,
+    ) -> None:
+        baseline = (
+            "# Example Behavior Specification\n\n"
+            "## Purpose\n\n"
+            "Describe the existing observable behavior for authorized "
+            "clients.\n\n"
+            "## Requirements\n\n"
+            "### Requirement: Expose the example\n\n"
+            "The system SHALL preserve the captured behavior.\n\n"
+            "#### Scenario: Captured behavior succeeds\n\n"
+            "- **WHEN** the behavior is requested\n"
+            "- **THEN** the captured result is returned\n"
+        )
+        roadmap = copy.deepcopy(self.roadmap)
+        roadmap["capabilities"][0]["lifecycle"] = "existing"
+        roadmap["capabilities"][0]["introduced_by"] = None
+        impact = roadmap["changes"][0]["capability_impacts"][0]
+        impact["capability_effect"] = "evolve"
+        impact["expected_base"]["state"] = "present"
+        impact["requirement_ops"][0]["op"] = "MODIFIED"
+        self._set_main_spec_snapshot(
+            roadmap, "example-behavior", baseline
+        )
+        self._refresh_selection(roadmap)
+        main = (
+            self.root
+            / "openspec"
+            / "specs"
+            / "example-behavior"
+            / "spec.md"
+        )
+        main.parent.mkdir(parents=True, exist_ok=True)
+        main.write_text(baseline, encoding="utf-8")
+        original_resolve_main = (
+            resolve_packet_module._resolve_main_specs
+        )
+
+        def main_then_swap(*args, **kwargs):
+            result = original_resolve_main(*args, **kwargs)
+            main.write_text(
+                baseline.replace(
+                    "captured behavior",
+                    "late swapped behavior",
+                ),
+                encoding="utf-8",
+            )
+            return result
+
+        with mock.patch.object(
+            resolve_packet_module,
+            "_resolve_main_specs",
+            side_effect=main_then_swap,
+        ):
+            main_swap = resolve(
+                self.root,
+                roadmap,
+                self.index,
+                "add-example-behavior",
+            )
+        self.assertFalse(main_swap["ok"], main_swap)
+        self.assertEqual(
+            main_swap["error_type"], "terminal_revision_failure"
+        )
+        self.assertIn(
+            "main-spec-terminal-revision-drift",
+            {
+                failure["code"]
+                for failure in main_swap["failures"]
+            },
+            main_swap,
+        )
+
+        main.unlink()
+
+        def main_then_archive(*args, **kwargs):
+            result = original_resolve_main(*args, **kwargs)
+            (
+                self.root
+                / "openspec"
+                / "changes"
+                / "archive"
+                / "2026-07-27-add-example-behavior"
+            ).mkdir(parents=True)
+            return result
+
+        with mock.patch.object(
+            resolve_packet_module,
+            "_resolve_main_specs",
+            side_effect=main_then_archive,
+        ):
+            target_swap = resolve(
+                self.root,
+                self.roadmap,
+                self.index,
+                "add-example-behavior",
+            )
+        self.assertFalse(target_swap["ok"], target_swap)
+        self.assertEqual(
+            target_swap["error_type"], "terminal_revision_failure"
+        )
+        self.assertIn(
+            "target-terminal-archive-state-drift",
+            {
+                failure["code"]
+                for failure in target_swap["failures"]
+            },
+            target_swap,
+        )
+
+    def test_target_terminal_fence_runs_after_terminal_strict(
+        self,
+    ) -> None:
+        original_strict = (
+            resolve_packet_module
+            ._authoritative_spec_validation_failures
+        )
+        calls = 0
+
+        def strict_then_archive(*args, **kwargs):
+            nonlocal calls
+            failures = original_strict(*args, **kwargs)
+            calls += 1
+            if calls == 2:
+                (
+                    self.root
+                    / "openspec"
+                    / "changes"
+                    / "archive"
+                    / "2026-07-27-add-example-behavior"
+                ).mkdir(parents=True)
+            return failures
+
+        with mock.patch.object(
+            resolve_packet_module,
+            "_authoritative_spec_validation_failures",
+            side_effect=strict_then_archive,
+        ):
+            payload = resolve(
+                self.root,
+                self.roadmap,
+                self.index,
+                "add-example-behavior",
+            )
+        self.assertEqual(calls, 2)
+        self.assertFalse(payload["ok"], payload)
+        self.assertEqual(
+            payload["error_type"], "terminal_revision_failure"
+        )
+        self.assertIn(
+            "target-terminal-archive-state-drift",
+            {
+                failure["code"]
+                for failure in payload["failures"]
+            },
+            payload,
+        )
+
+    def test_archive_parse_and_digest_share_one_terminal_snapshot(
+        self,
+    ) -> None:
+        roadmap, target = self._same_stage_overlay_roadmap()
+        archive = self._materialize_base_archive(roadmap)
+        delta = (
+            archive
+            / "specs"
+            / "example-behavior"
+            / "spec.md"
+        )
+        original_verify = resolve_packet_module._verify_archived_delta
+        calls = 0
+
+        def verify_then_swap(*args, **kwargs):
+            nonlocal calls
+            result = original_verify(*args, **kwargs)
+            calls += 1
+            if calls == 1:
+                delta.write_text(
+                    delta.read_text(encoding="utf-8").replace(
+                        "documented outcome",
+                        "different archive version",
+                    ),
+                    encoding="utf-8",
+                )
+            return result
+
+        with mock.patch.object(
+            resolve_packet_module,
+            "_verify_archived_delta",
+            side_effect=verify_then_swap,
+        ):
+            payload = resolve(
+                self.root, roadmap, self.index, target
+            )
+        self.assertFalse(payload["ok"], payload)
+        self.assertEqual(
+            payload["error_type"], "terminal_revision_failure"
+        )
+        self.assertTrue(
+            {
+                "cumulative-archive-requirement-drift",
+                "archive-terminal-revision-drift",
+            }
+            & {
+                failure["code"]
+                for failure in payload["failures"]
+            },
+            payload,
+        )
+
+    def test_root_propose_runs_pinned_strict_main_validation(
+        self,
+    ) -> None:
+        invalid = (
+            self.root
+            / "openspec"
+            / "specs"
+            / "invalid-probe"
+            / "spec.md"
+        )
+        invalid.parent.mkdir(parents=True, exist_ok=True)
+        invalid.write_text(
+            "# invalid-probe Specification\n\n"
+            "## Purpose\n\n"
+            "Describe a substantive invalid strict-validation probe.\n\n"
+            "## Requirements\n\n"
+            "### Requirement: Invalid prose\n\n"
+            "This body has no normative keyword and no Scenario.\n",
+            encoding="utf-8",
+        )
+        payload = resolve(
+            self.root,
+            self.roadmap,
+            self.index,
+            "add-example-behavior",
+        )
+        self.assertFalse(payload["ok"], payload)
+        self.assertEqual(
+            payload["error_type"],
+            "authoritative_spec_validation_failure",
+        )
+        self.assertIn(
+            "authoritative-spec-validation-failed",
+            {failure["code"] for failure in payload["failures"]},
+            payload,
+        )
+
     def test_resolver_handoff_carries_live_modified_block_and_post_state(self) -> None:
         roadmap = copy.deepcopy(self.roadmap)
         roadmap["capabilities"][0]["lifecycle"] = "existing"
@@ -3571,6 +4239,77 @@ print(json.dumps({
             },
             last_evolve_report,
         )
+        for version in ("1.6.0-rc.1", "1.6.0+build.1"):
+            with self.subTest(version=version):
+                versioned_retire = removal_roadmap(
+                    "retire", baseline_one
+                )
+                versioned_retire["openspec"]["version"] = version
+                report = validate_roadmap(
+                    versioned_retire,
+                    self.index,
+                    strict=False,
+                    replay_forward=False,
+                )
+                self.assertIn(
+                    "retire-last-requirement-unsupported",
+                    {issue["code"] for issue in report["issues"]},
+                    report,
+                )
+
+    def test_openspec_version_requires_canonical_semver(self) -> None:
+        outline_template = copy.deepcopy(
+            self.roadmap["selection_evidence"]["outlines"][0]
+        )
+        for version in (
+            " 1.6.0",
+            "1.6.0 ",
+            "v1.6.0",
+            "1.6.0-rc.01",
+            "1.06.0",
+        ):
+            with self.subTest(version=version):
+                invalid = copy.deepcopy(self.roadmap)
+                invalid["openspec"]["version"] = version
+                report = validate_roadmap(
+                    invalid,
+                    self.index,
+                    strict=False,
+                    replay_forward=False,
+                )
+                self.assertIn(
+                    "openspec-version-semver",
+                    {issue["code"] for issue in report["issues"]},
+                    report,
+                )
+                outline = copy.deepcopy(outline_template)
+                outline["openspec"]["version"] = version
+                outline_report = validate_outline(
+                    outline, self.index, strict=False
+                )
+                self.assertIn(
+                    "openspec-version-semver",
+                    {
+                        issue["code"]
+                        for issue in outline_report["issues"]
+                    },
+                    outline_report,
+                )
+        for version in ("1.6.0-rc.1", "1.6.0+build.1"):
+            with self.subTest(canonical=version):
+                valid = copy.deepcopy(self.roadmap)
+                valid["openspec"]["version"] = version
+                report = validate_roadmap(
+                    valid,
+                    self.index,
+                    strict=False,
+                    replay_forward=False,
+                )
+                self.assertNotIn(
+                    "openspec-version-semver",
+                    {issue["code"] for issue in report["issues"]},
+                    report,
+                )
 
     def test_retire_still_rejects_non_removed_ops_and_seeds(self) -> None:
         invalid = copy.deepcopy(self.roadmap)
@@ -3886,7 +4625,7 @@ print(json.dumps({
                 self.root, roadmap_change, archive
             )
         self.assertIn(
-            "archived-delta-directory-unreadable",
+            "archived-delta-unreadable",
             {failure["code"] for failure in delta_failures},
             delta_failures,
         )
@@ -3929,6 +4668,22 @@ print(json.dumps({
                 "**Reason**: Too late.\n\n"
                 "**Migration**: Too late."
             ),
+            (
+                "**reason**: Lowercase is not canonical.\n\n"
+                "**Migration**: Use the replacement."
+            ),
+            (
+                "**Reason**: Canonical reason.\n\n"
+                "**migration**: Lowercase is not canonical."
+            ),
+            (
+                " **Reason**: Leading space is forbidden.\n\n"
+                "**Migration**: Use the replacement."
+            ),
+            (
+                "\t**Reason**: Leading tab is forbidden.\n\n"
+                "**Migration**: Use the replacement."
+            ),
         ):
             with self.subTest(body=malformed_body):
                 parsed = parse_delta_spec(
@@ -3937,6 +4692,13 @@ print(json.dumps({
                     "{}\n".format(malformed_body)
                 )
                 self.assertTrue(parsed["errors"], parsed)
+        canonical_removed = parse_delta_spec(
+            "## REMOVED Requirements\n\n"
+            "### Requirement: Retire the legacy behavior\n\n"
+            "**Reason**: Retire the obsolete behavior.\n\n"
+            "**Migration**: Use the replacement behavior.\n"
+        )
+        self.assertEqual(canonical_removed["errors"], [])
 
         fenced_structure = parse_delta_spec(
             "```markdown\n"
@@ -4987,7 +5749,7 @@ print(json.dumps({
 
         def main_content(raw):
             return (
-                "# Rename Probe Specification\n\n"
+                "# rename-probe Specification\n\n"
                 "## Purpose\n\n{}\n\n"
                 "## Requirements\n\n{}".format(purpose, raw)
             )
@@ -5010,6 +5772,7 @@ print(json.dumps({
                     {
                         "id": capability,
                         "lifecycle": lifecycle,
+                        "purpose": purpose,
                     }
                 ],
                 "main_specs_baseline": {
@@ -5067,6 +5830,61 @@ print(json.dumps({
             [(added, added_delta), (renamed, renamed_delta)],
         )
         self.assertEqual(known, [])
+        envelope_variants = [
+            (
+                main_content(version_one_new).replace(
+                    "# rename-probe Specification",
+                    "# Arbitrary Specification",
+                ),
+                "cumulative-main-spec-title-drift",
+            ),
+            (
+                main_content(version_one_new).replace(
+                    purpose,
+                    "A different substantive purpose is not authorized.",
+                ),
+                "cumulative-main-spec-purpose-drift",
+            ),
+            (
+                main_content(version_one_new)
+                + "\n## Undeclared Contract\n\n"
+                "This normative section was never authorized.\n",
+                "cumulative-main-spec-section-order-drift",
+            ),
+            (
+                main_content(version_one_new).replace(
+                    "## Requirements\n\n",
+                    (
+                        "## Requirements\n\n"
+                        "This unmodeled normative prelude MUST remain "
+                        "visible.\n\n"
+                    ),
+                ),
+                "cumulative-main-spec-requirements-prefix-drift",
+            ),
+        ]
+        for content, expected_code in envelope_variants:
+            with self.subTest(envelope=expected_code):
+                main_path.write_text(content, encoding="utf-8")
+                envelope_failures = (
+                    _verify_cumulative_archived_sync(
+                        self.root,
+                        greenfield,
+                        [
+                            (added, added_delta),
+                            (renamed, renamed_delta),
+                        ],
+                    )
+                )
+                self.assertIn(
+                    expected_code,
+                    {
+                        failure["code"]
+                        for failure in envelope_failures
+                    },
+                    envelope_failures,
+                )
+        write_main(version_one_new)
         main_path.write_text(
             main_path.read_text(encoding="utf-8").replace(
                 "version-one behavior", "drifted behavior"
@@ -5122,6 +5940,28 @@ print(json.dumps({
             [(renamed, renamed_delta)],
         )
         self.assertEqual(pure_rename, [])
+        main_path.write_text(
+            main_path.read_text(encoding="utf-8").replace(
+                purpose,
+                "A different brownfield purpose is unauthorized.",
+            ),
+            encoding="utf-8",
+        )
+        brownfield_purpose_drift = (
+            _verify_cumulative_archived_sync(
+                self.root,
+                brownfield,
+                [(renamed, renamed_delta)],
+            )
+        )
+        self.assertIn(
+            "cumulative-main-spec-purpose-drift",
+            {
+                failure["code"]
+                for failure in brownfield_purpose_drift
+            },
+            brownfield_purpose_drift,
+        )
 
         write_main(untouched + "\n" + version_one_new.replace(
             "version-one behavior", "drifted behavior"
@@ -5809,7 +6649,11 @@ print(json.dumps({
                 gate_trust_policy_path=self.gate_trust_policy_path,
             )
         self.assertTrue(result["ok"], result)
-        trusted.assert_called_once()
+        self.assertEqual(
+            trusted.call_count,
+            2,
+            "authoritative phase authority is resolved initially and at the terminal fence",
+        )
         self.assertFalse(
             hasattr(resolve_packet_module, "_resolve_phase_gates")
         )
@@ -6894,6 +7738,53 @@ print(json.dumps({
         self.assertEqual(
             [section["title"] for section in parsed["sections"]],
             ["Purpose", "Requirements", "Appendix"],
+        )
+
+    def test_main_spec_envelope_spans_ignore_fenced_duplicates(self) -> None:
+        content = (
+            "# span-probe Specification\n\n"
+            "```markdown\n"
+            "## Purpose\n\n"
+            "Preserve a substantive span-probe purpose exactly.\n"
+            "```\n\n"
+            "## Purpose\n\n"
+            "Preserve a substantive span-probe purpose exactly.\n\n"
+            "## Requirements\n\n"
+            "The following real contract is authoritative.\n\n"
+            "```markdown\n"
+            "### Requirement: Real behavior\n\n"
+            "The system SHALL show a fenced example.\n"
+            "```\n\n"
+            "### Requirement: Real behavior\n\n"
+            "The system SHALL preserve the real behavior.\n\n"
+            "#### Scenario: Real behavior succeeds\n\n"
+            "- **WHEN** the real behavior is requested\n"
+            "- **THEN** it succeeds\n"
+        )
+        parsed = parse_main_spec(content)
+        self.assertEqual(parsed["errors"], [])
+        shell = resolve_packet_module._parsed_spec_shell(
+            parsed, content, rebuilt=True
+        )
+        self.assertIn("```markdown", shell["document_prefix"])
+        self.assertIn(
+            "The following real contract is authoritative.",
+            shell["requirements_prefix"],
+        )
+        self.assertIn(
+            "The system SHALL show a fenced example.",
+            shell["requirements_prefix"],
+        )
+        drifted = content.replace(
+            "The system SHALL show a fenced example.",
+            "The fenced duplicate changed substantively.",
+        )
+        drifted_shell = resolve_packet_module._parsed_spec_shell(
+            parse_main_spec(drifted), drifted, rebuilt=True
+        )
+        self.assertNotEqual(
+            shell["requirements_prefix"],
+            drifted_shell["requirements_prefix"],
         )
 
     def test_skill_tree_mismatch_fails_closed(self) -> None:
