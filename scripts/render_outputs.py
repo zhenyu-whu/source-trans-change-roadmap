@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -157,8 +158,11 @@ def _change_packet(
         capability = capabilities[cap_id]
         operations = "; ".join(
             (
-                "{} {} → {}".format(
-                    operation["op"], operation["from"], operation["to"]
+                "{} {} → {} ({})".format(
+                    operation["op"],
+                    operation["from"],
+                    operation["to"],
+                    operation["migration_constraint"],
                 )
                 if operation["op"] == "RENAMED"
                 else "{} {}".format(
@@ -316,6 +320,8 @@ def _roadmap_markdown(
         "",
         "- Roadmap: `{}`".format(roadmap["roadmap_id"]),
         "- Selected lens: `{}`".format(roadmap["lens"]),
+        "- Planning profile: `{}`".format(roadmap["planning_profile"]),
+        "- Stage order: {}".format(" → ".join(roadmap["stage_order"])),
         "- OpenSpec: `{}` / `{}`".format(
             roadmap["openspec"]["version"], roadmap["openspec"]["schema"]
         ),
@@ -430,9 +436,28 @@ def _roadmap_markdown(
                 "- High-risk permissions: {}".format(
                     "; ".join(guardrail["high_risk_permissions"])
                 ),
-                "",
             ]
         )
+        fixture_policy = guardrail.get("fixture_policy")
+        if isinstance(fixture_policy, dict):
+            lines.append(
+                "- Fixture policy: `{}` / `{}` / interactive maintenance `{}`".format(
+                    fixture_policy.get("resource"),
+                    fixture_policy.get("mode"),
+                    fixture_policy.get("interactive_maintenance"),
+                )
+            )
+        permission_boundary = guardrail.get("permission_boundary")
+        if isinstance(permission_boundary, dict):
+            lines.append(
+                "- Permission boundary at `{}`: {}".format(
+                    permission_boundary.get("stage"),
+                    ", ".join(
+                        permission_boundary.get("protected_operations", [])
+                    ),
+                )
+            )
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -510,6 +535,63 @@ def _copy_if_needed(source: Path, destination: Path) -> None:
     shutil.copyfile(str(source), str(destination))
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _previous_manifest(output: Path) -> Dict[str, Any]:
+    path = output / "render-manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        manifest = load_json(path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if manifest.get("kind") != "roadmap-render-manifest":
+        return {}
+    return manifest
+
+
+def _safe_generated_path(output: Path, relative: Any) -> Optional[Path]:
+    if not isinstance(relative, str) or not relative:
+        return None
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        return None
+    candidate = (output / relative_path).resolve()
+    try:
+        candidate.relative_to(output.resolve())
+    except ValueError:
+        return None
+    return candidate
+
+
+def _remove_stale_generated_files(
+    output: Path,
+    previous: Dict[str, Any],
+    current_paths: Set[str],
+) -> None:
+    records = previous.get("generated_files")
+    if not isinstance(records, list):
+        return
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        relative = record.get("path")
+        expected_sha = record.get("sha256")
+        if relative in current_paths or not re.fullmatch(
+            r"[0-9a-f]{64}", expected_sha if isinstance(expected_sha, str) else ""
+        ):
+            continue
+        path = _safe_generated_path(output, relative)
+        if (
+            path is not None
+            and path.is_file()
+            and _sha256_file(path) == expected_sha
+        ):
+            path.unlink()
+
+
 def render(
     roadmap_path: Path,
     index_path: Path,
@@ -524,6 +606,7 @@ def render(
             "roadmap validation failed: {}".format(json.dumps(report["summary"]))
         )
 
+    previous_manifest = _previous_manifest(output)
     output.mkdir(parents=True, exist_ok=True)
     packets_dir = output / "packets"
     packets_dir.mkdir(parents=True, exist_ok=True)
@@ -616,6 +699,21 @@ def render(
         }
     )
 
+    generated_paths: Set[str] = {
+        "roadmap.json",
+        "source-index.json",
+        "roadmap.md",
+        "coverage.md",
+    }
+    generated_paths.update(record["path"] for record in packet_records)
+    generated_paths.update(record["path"] for record in selection_records)
+    generated_records = [
+        {"path": relative, "sha256": _sha256_file(output / relative)}
+        for relative in sorted(generated_paths)
+    ]
+    _remove_stale_generated_files(
+        output, previous_manifest, generated_paths
+    )
     manifest = {
         "schema_version": "1.1",
         "kind": "roadmap-render-manifest",
@@ -623,6 +721,7 @@ def render(
         "source_set_digest": roadmap["source_set_digest"],
         "packets": packet_records,
         "selection": selection_records,
+        "generated_files": generated_records,
         "source_warnings": source_index.get("warnings", []),
     }
     write_json(output / "render-manifest.json", manifest)

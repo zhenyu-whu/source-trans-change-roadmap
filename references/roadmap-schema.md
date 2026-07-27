@@ -3,7 +3,7 @@
 ## Contents
 
 1. Top-level contract
-2. Source references and reading contracts
+2. Source discovery and references
 3. Main specs baseline
 4. Capabilities and impacts
 5. Typed dependencies and sizing
@@ -11,7 +11,7 @@
 7. Phase guardrails
 8. Coverage assignments
 9. Outline and selection evidence
-10. Freshness semantics
+10. Freshness and rendering semantics
 
 ## Top-level contract
 
@@ -26,6 +26,8 @@ Required fields:
 | `roadmap_id` | Stable kebab-case ID |
 | `title` | Human title |
 | `lens` | Selected lens, disclosed only after blind selection |
+| `planning_profile` | `generic` or `decision-engine` validation profile |
+| `stage_order` | Unique, ordered stage IDs used by changes, milestones, and guardrails |
 | `openspec` | Local CLI version and schema |
 | `main_specs_baseline` | Snapshot or propose-time recomputation protocol |
 | `source_set_digest` | Exact digest from `source-index.json` |
@@ -39,9 +41,21 @@ Required fields:
 | `coverage.assignments` | Exhaustive source-section inventory |
 | `selection_evidence` | Anonymous outlines, validations, evaluation, winner |
 
-## Source references and reading contracts
+Unknown fields are rejected at the roadmap, capability, change, impact, guardrail, coverage, and
+selection boundaries. Put explanatory prose in the documented rationale/notes fields.
 
-A reference contains:
+## Source discovery and references
+
+`source-index.json` schema 1.1 preserves the original discovery operation in `source_inputs`.
+Descriptors are deterministic `file`, `directory` (`**/*.md`), or project-relative `glob`
+records. The resolver replays them, so an added or deleted Markdown member is source-set drift.
+Sources outside the project root are rejected unless the operator explicitly passes
+`--allow-outside-root`; that opt-in produces non-portable absolute descriptors.
+
+Any normalized non-empty content before the first Markdown heading, including YAML frontmatter,
+is indexed as a synthetic `Document preamble` section and must receive a coverage assignment.
+
+A source reference contains:
 
 ```json
 {
@@ -126,7 +140,8 @@ Change impact:
     {
       "op": "RENAMED",
       "from": "Old requirement",
-      "to": "New requirement"
+      "to": "New requirement",
+      "migration_constraint": "Preserve old-name compatibility during migration."
     }
   ],
   "expected_base": {
@@ -139,6 +154,10 @@ Change impact:
 
 Keep `capability_effect` (`introduce`, `evolve`, `retire`) separate from requirement operations
 (`ADDED`, `MODIFIED`, `REMOVED`, `RENAMED`).
+
+Each ADDED/MODIFIED target and each RENAMED `to` target has exactly one same-name requirement seed.
+RENAMED also requires a non-empty migration constraint. REMOVED has no replacement seed. A
+`retire` impact contains only REMOVED operations and its specs brief has no seeds.
 
 ## Typed dependencies and sizing
 
@@ -206,7 +225,9 @@ Every touched capability has exactly one specs brief:
 }
 ```
 
-Every seed must have direct references. The specs-level source contract cannot replace them.
+Every non-removal seed must have direct references. The specs-level source contract cannot replace
+them. Seeds and operations are checked in both directions; an unmatched operation or seed is
+invalid.
 
 ## Phase guardrails
 
@@ -220,11 +241,26 @@ Every seed must have direct references. The specs-level source contract cannot r
   "high_risk_permissions": [
     "List mutation requires the P1 high-risk permission boundary"
   ],
+  "fixture_policy": {
+    "resource": "list",
+    "mode": "bootstrap-only",
+    "interactive_maintenance": false
+  },
+  "permission_boundary": {
+    "stage": "p1",
+    "protected_operations": [
+      "list-mutation",
+      "credential-management",
+      "high-risk-switches"
+    ]
+  },
   "source_refs": []
 }
 ```
 
-Use `negative-and-deferred-read` references with `use_for: deferred`.
+Both stages must exist in `stage_order`, and the deferred stage must occur strictly later. The
+`decision-engine` profile requires the structured `p0-list-fixture-boundary` shown above. Use
+`negative-and-deferred-read` references with `use_for: deferred`.
 
 ## Coverage assignments
 
@@ -241,12 +277,14 @@ Classify every indexed section exactly once:
 
 Allowed classifications: `required`, `related`, `deferred`, `unassigned`.
 
-- Required must link to an in-scope capability and a Must Read reference.
-- Related must have a Related Read reference.
-- Deferred must have a Negative and Deferred Read reference.
-- Unassigned must have no capability link and no roadmap reference.
+- Required must link to an in-scope capability and have exactly Must Read provenance.
+- Related must have exactly Related Read provenance.
+- Deferred must have exactly Negative and Deferred Read provenance.
+- Unassigned must have no capability link and no validated roadmap provenance.
 
-The exhaustive inventory is a human assignment gate, not keyword-based semantic classification.
+Only references that pass field, document, section, digest, `use_for`, and `read_class` validation
+enter the provenance registry. Arbitrary metadata cannot satisfy coverage. The exhaustive
+inventory is a human assignment gate, not keyword-based semantic classification.
 
 ## Outline and selection evidence
 
@@ -278,13 +316,19 @@ The selected full roadmap embeds:
 ```
 
 Preserve at least three valid outlines. Each validation report and digest must match the
-deterministic validator. The evaluation covers every outline, selects a non-vetoed winner, and
-records corrections. The winner projection must equal the full roadmap's capability/DAG/coverage
-projection. Every borrowed mechanism records source candidate, evidence, application, and
-successful revalidation.
+deterministic validator. The evaluation covers every outline exactly once and selects a
+non-vetoed candidate that also exists in the preserved outlines. The winner must identify that
+same candidate, use a lowercase 64-character digest, and equal the full roadmap's
+capability/DAG/coverage projection. Every borrowed mechanism records source candidate, evidence,
+application, and successful revalidation.
 
-## Freshness semantics
+## Freshness and rendering semantics
 
-`resolve_packet.py` reindexes source files and verifies whole-file, source-set, section,
-heading/anchor, and digest identity. It also checks live main specs and requirement-operation
-preconditions. Any mismatch exits non-zero. Explicit historical alias warnings remain non-blocking.
+`resolve_packet.py` replays original discovery descriptors, reindexes all current members, and
+verifies membership, whole-file, source-set, section, heading/anchor, and digest identity. It also
+checks live main specs and requirement-operation preconditions. Any mismatch exits non-zero.
+Explicit historical alias warnings remain non-blocking.
+
+`render-manifest.json.generated_files` records every renderer-owned payload path and digest (the
+manifest does not self-hash). On the next render, a stale file is removed only when the prior
+manifest owned it and its current digest still matches; user-created or edited files are preserved.

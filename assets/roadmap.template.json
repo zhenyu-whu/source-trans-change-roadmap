@@ -4,6 +4,12 @@
   "roadmap_id": "example-roadmap",
   "title": "Example roadmap",
   "lens": "vertical-slice",
+  "planning_profile": "decision-engine",
+  "stage_order": [
+    "p0",
+    "p1",
+    "post-mvp"
+  ],
   "openspec": {
     "version": "1.6.0",
     "schema": "spec-driven"
@@ -179,6 +185,19 @@
       "high_risk_permissions": [
         "List mutation remains behind P1 high-risk permissions"
       ],
+      "fixture_policy": {
+        "resource": "list",
+        "mode": "bootstrap-only",
+        "interactive_maintenance": false
+      },
+      "permission_boundary": {
+        "stage": "p1",
+        "protected_operations": [
+          "list-mutation",
+          "credential-management",
+          "high-risk-switches"
+        ]
+      },
       "source_refs": []
     }
   ],

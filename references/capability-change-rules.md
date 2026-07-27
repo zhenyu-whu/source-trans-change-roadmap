@@ -41,10 +41,11 @@ Keep the spec-level effect separate from requirement-level delta operations.
 - `ADDED`
 - `MODIFIED`
 - `REMOVED`
-- `RENAMED`, with explicit `from` and `to`
+- `RENAMED`, with explicit `from`, `to`, and `migration_constraint`
 
-An `introduce` impact may contain only `ADDED`. A `retire` impact must contain `REMOVED`.
-Every operation names its requirement independently of the capability effect.
+An `introduce` impact may contain only `ADDED`. A `retire` impact contains only `REMOVED`.
+Each ADDED/MODIFIED target and RENAMED `to` target maps to exactly one same-name seed; REMOVED
+maps to no seed. No seed may exist without a matching non-removal operation.
 
 ## Change sizing
 
@@ -128,10 +129,12 @@ Every artifact uses:
 Every requirement seed also carries its own direct Must Read source references. A capability-level
 bucket cannot substitute for seed evidence.
 
-Explicitly classify every indexed section as `required`, `related`, `deferred`, or `unassigned`.
-Link required sections to in-scope capabilities. A required section must resolve through Must Read;
-a related section through Related Read; a deferred section through Negative and Deferred Read.
-An unassigned section cannot claim capability relevance or be referenced elsewhere.
+Explicitly classify every indexed section, including synthetic preambles, as `required`, `related`,
+`deferred`, or `unassigned`. Link required sections to in-scope capabilities. A required section
+must resolve only through Must Read; a related section only through Related Read; a deferred
+section only through Negative and Deferred Read. An unassigned section cannot claim capability
+relevance or have validated references elsewhere. Only references that pass document, section,
+digest, use, and class checks count as provenance.
 
 This is an assignment gate, not semantic auto-classification. The planner must review the inventory.
 
@@ -147,6 +150,11 @@ When planning the decision-engine source set:
 
 Put these statements in a phase guardrail and in packet Negative and Deferred Read. Do not infer
 P1 interactive administration from a P0 fixture requirement.
+
+Declare an ordered `stage_order`; guardrail `deferred_stage` must occur strictly after
+`current_stage`. For `planning_profile: decision-engine`, use `p0-list-fixture-boundary` with a
+structured bootstrap-only list `fixture_policy` and a P1 `permission_boundary` protecting
+list-mutation, credential-management, and high-risk-switches.
 
 For other products, apply the same pattern: separate fixture/bootstrap preparation from interactive
 maintenance and preserve the source-defined permission phase.

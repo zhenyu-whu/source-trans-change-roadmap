@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 DOC_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])"
@@ -37,12 +37,18 @@ def normalize_text(value: str) -> str:
     return "\n".join(lines)
 
 
-def make_portable_path(path: Path, root: Path) -> str:
+def make_portable_path(
+    path: Path, root: Path, allow_outside_root: bool = False
+) -> str:
     resolved = path.resolve()
     try:
         return resolved.relative_to(root.resolve()).as_posix()
     except ValueError:
-        return resolved.as_posix()
+        if allow_outside_root:
+            return resolved.as_posix()
+        raise ValueError(
+            "source '{}' is outside project root '{}'".format(resolved, root.resolve())
+        )
 
 
 def resolve_portable_path(root: Path, stored_path: str) -> Path:
@@ -63,26 +69,116 @@ def parse_alias(value: str) -> Tuple[str, str]:
     return declared.rstrip("/"), resolved.rstrip("/")
 
 
-def discover_markdown_sources(root: Path, inputs: Sequence[str]) -> List[Path]:
-    found: Dict[str, Path] = {}
+def describe_source_inputs(
+    root: Path,
+    inputs: Sequence[str],
+    allow_outside_root: bool = False,
+) -> List[Dict[str, Any]]:
+    root = root.resolve()
+    descriptors: List[Dict[str, Any]] = []
     for raw in inputs:
         candidate = Path(raw)
         if not candidate.is_absolute():
             candidate = root / candidate
         if candidate.is_dir():
-            paths: Iterable[Path] = candidate.rglob("*.md")
+            stored = make_portable_path(candidate, root, allow_outside_root)
+            descriptors.append(
+                {
+                    "kind": "directory",
+                    "path": stored,
+                    "pattern": "**/*.md",
+                    "portable": not Path(stored).is_absolute(),
+                }
+            )
         elif candidate.is_file():
-            paths = [candidate]
+            stored = make_portable_path(candidate, root, allow_outside_root)
+            descriptors.append(
+                {
+                    "kind": "file",
+                    "path": stored,
+                    "portable": not Path(stored).is_absolute(),
+                }
+            )
         else:
-            # pathlib glob is intentionally rooted, deterministic, and network-free.
-            paths = root.glob(raw)
+            pattern = raw.replace("\\", "/")
+            pattern_path = Path(pattern)
+            if pattern_path.is_absolute() or ".." in pattern_path.parts:
+                raise ValueError(
+                    "glob source inputs must be project-relative and cannot contain '..'"
+                )
+            descriptors.append(
+                {
+                    "kind": "glob",
+                    "pattern": pattern,
+                    "portable": True,
+                }
+            )
+    return descriptors
+
+
+def discover_from_descriptors(
+    root: Path,
+    descriptors: Sequence[Dict[str, Any]],
+    allow_outside_root: bool = False,
+    require_nonempty: bool = True,
+) -> List[Path]:
+    root = root.resolve()
+    found: Dict[str, Path] = {}
+    for descriptor in descriptors:
+        if not isinstance(descriptor, dict):
+            raise ValueError("source input descriptors must be objects")
+        kind = descriptor.get("kind")
+        if kind in {"file", "directory"}:
+            stored_path = descriptor.get("path")
+            if not isinstance(stored_path, str) or not stored_path:
+                raise ValueError("{} descriptor requires a path".format(kind))
+            stored = Path(stored_path)
+            if stored.is_absolute() and not allow_outside_root:
+                raise ValueError(
+                    "absolute source input descriptors require allow_outside_root"
+                )
+            if not stored.is_absolute() and ".." in stored.parts:
+                raise ValueError("source input descriptor paths cannot contain '..'")
+            candidate = resolve_portable_path(root, stored_path)
+            if kind == "directory":
+                pattern = descriptor.get("pattern")
+                if pattern != "**/*.md":
+                    raise ValueError("directory descriptor pattern must be '**/*.md'")
+                paths: Iterable[Path] = candidate.rglob("*.md")
+            else:
+                paths = [candidate]
+        elif kind == "glob":
+            pattern = descriptor.get("pattern")
+            if not isinstance(pattern, str):
+                raise ValueError("glob descriptor requires a pattern")
+            pattern_path = Path(pattern)
+            if pattern_path.is_absolute() or ".." in pattern_path.parts:
+                raise ValueError(
+                    "glob source input descriptors must be project-relative "
+                    "and cannot contain '..'"
+                )
+            paths = root.glob(pattern)
+        else:
+            raise ValueError("unknown source input descriptor kind '{}'".format(kind))
         for path in paths:
             if path.is_file() and path.suffix.lower() == ".md":
                 resolved = path.resolve()
                 found[resolved.as_posix()] = resolved
-    if not found:
+    if require_nonempty and not found:
         raise ValueError("no Markdown source files were found")
     return [found[key] for key in sorted(found)]
+
+
+def discover_markdown_sources(
+    root: Path,
+    inputs: Sequence[str],
+    allow_outside_root: bool = False,
+) -> List[Path]:
+    return discover_from_descriptors(
+        root,
+        describe_source_inputs(root, inputs, allow_outside_root),
+        allow_outside_root=allow_outside_root,
+    )
 
 
 def _anchor(lines: Sequence[str], reverse: bool = False) -> str:
@@ -120,6 +216,29 @@ def parse_markdown_sections(text: str, stored_path: str) -> List[Dict[str, Any]]
 
     sections: List[Dict[str, Any]] = []
     id_counts: Dict[str, int] = {}
+    first_heading_line = headings[0]["line"] if headings else len(lines) + 1
+    preamble_lines = lines[: first_heading_line - 1]
+    normalized_preamble = normalize_text("\n".join(preamble_lines))
+    if normalized_preamble:
+        content_sha256 = sha256_text(normalized_preamble)
+        identity = "\0".join(
+            [stored_path, "__document_preamble__", content_sha256]
+        )
+        sections.append(
+            {
+                "section_id": "sec-" + sha256_text(identity)[:16],
+                "title": "Document preamble",
+                "level": 0,
+                "heading_path": ["Document preamble"],
+                "line_start": 1,
+                "line_end": first_heading_line - 1,
+                "start_anchor": _anchor(preamble_lines),
+                "end_anchor": _anchor(preamble_lines, reverse=True),
+                "content_sha256": content_sha256,
+                "char_count": len(normalized_preamble),
+                "synthetic": True,
+            }
+        )
     for index, heading in enumerate(headings):
         end_line = len(lines)
         for later in headings[index + 1 :]:
@@ -152,18 +271,22 @@ def parse_markdown_sections(text: str, stored_path: str) -> List[Dict[str, Any]]
                 "end_anchor": _anchor(section_lines, reverse=True),
                 "content_sha256": content_sha256,
                 "char_count": len(normalized),
+                "synthetic": False,
             }
         )
     return sections
 
 
-def build_document(path: Path, root: Path) -> Dict[str, Any]:
+def build_document(
+    path: Path, root: Path, allow_outside_root: bool = False
+) -> Dict[str, Any]:
     raw = path.read_bytes()
     text = raw.decode("utf-8")
-    stored_path = make_portable_path(path, root)
+    stored_path = make_portable_path(path, root, allow_outside_root)
     file_sha256 = sha256_bytes(raw)
     sections = parse_markdown_sections(text, stored_path)
-    title = sections[0]["title"] if sections else path.stem
+    real_sections = [section for section in sections if not section.get("synthetic")]
+    title = real_sections[0]["title"] if real_sections else path.stem
     document_id = "doc-" + sha256_text(stored_path + "\0" + file_sha256)[:16]
     return {
         "doc_id": document_id,
@@ -189,10 +312,26 @@ def build_source_index(
     root: Path,
     source_paths: Sequence[Path],
     aliases: Optional[Sequence[Tuple[str, str]]] = None,
+    source_inputs: Optional[Sequence[Dict[str, Any]]] = None,
+    allow_outside_root: bool = False,
 ) -> Dict[str, Any]:
     root = root.resolve()
     alias_map = dict(aliases or [])
-    documents = [build_document(path, root) for path in source_paths]
+    if source_inputs is None:
+        generated_inputs: List[Dict[str, Any]] = []
+        for path in source_paths:
+            stored = make_portable_path(path, root, allow_outside_root)
+            generated_inputs.append(
+                {
+                    "kind": "file",
+                    "path": stored,
+                    "portable": not Path(stored).is_absolute(),
+                }
+            )
+        source_inputs = generated_inputs
+    documents = [
+        build_document(path, root, allow_outside_root) for path in source_paths
+    ]
     warnings: List[Dict[str, Any]] = []
     alias_records: List[Dict[str, Any]] = []
 
@@ -213,7 +352,9 @@ def build_source_index(
                         "document": document["path"],
                         "line": line,
                         "declared_path": declared,
-                        "resolved_path": make_portable_path(resolved_path, root),
+                        "resolved_path": make_portable_path(
+                            resolved_path, root, allow_outside_root
+                        ),
                         "message": "declared source path is missing; explicit alias resolves it",
                     }
                     warnings.append(record)
@@ -248,6 +389,8 @@ def build_source_index(
         "schema_version": SCHEMA_VERSION,
         "kind": "source-index",
         "project_root": root.as_posix(),
+        "allow_outside_root": allow_outside_root,
+        "source_inputs": list(source_inputs),
         "source_set_digest": source_set_digest,
         "documents": documents,
         "aliases": alias_records,
@@ -260,6 +403,25 @@ def build_source_index(
         json.dumps(stable_index, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     )
     return index
+
+
+def build_source_index_from_inputs(
+    root: Path,
+    inputs: Sequence[str],
+    aliases: Optional[Sequence[Tuple[str, str]]] = None,
+    allow_outside_root: bool = False,
+) -> Dict[str, Any]:
+    descriptors = describe_source_inputs(root, inputs, allow_outside_root)
+    sources = discover_from_descriptors(
+        root, descriptors, allow_outside_root=allow_outside_root
+    )
+    return build_source_index(
+        root,
+        sources,
+        aliases,
+        source_inputs=descriptors,
+        allow_outside_root=allow_outside_root,
+    )
 
 
 def write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -282,12 +444,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=parse_alias,
         help="Explicit missing-path mapping: declared=resolved",
     )
+    parser.add_argument(
+        "--allow-outside-root",
+        action="store_true",
+        help=(
+            "Explicitly allow non-portable source files outside --root. "
+            "The default is to reject them."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
         root = Path(args.root).resolve()
-        sources = discover_markdown_sources(root, args.sources)
-        index = build_source_index(root, sources, args.alias)
+        index = build_source_index_from_inputs(
+            root,
+            args.sources,
+            args.alias,
+            allow_outside_root=args.allow_outside_root,
+        )
         write_json(Path(args.output), index)
     except (OSError, UnicodeError, ValueError) as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)

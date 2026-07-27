@@ -9,7 +9,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from index_sources import build_document, resolve_portable_path
+from index_sources import (
+    build_document,
+    discover_from_descriptors,
+    resolve_portable_path,
+)
 from validate_roadmap import load_json, validate_roadmap
 
 
@@ -27,31 +31,85 @@ def _fresh_index(
     current_by_doc_id: Dict[str, Dict[str, Any]] = {}
     current_documents: List[Dict[str, Any]] = []
     failures: List[Dict[str, Any]] = []
+    descriptors = indexed.get("source_inputs")
+    if not isinstance(descriptors, list) or not descriptors:
+        return current_by_doc_id, [
+            {
+                "code": "source-input-descriptors-missing",
+                "message": (
+                    "source-index must preserve the original file, directory, "
+                    "or glob discovery inputs"
+                ),
+            }
+        ]
+    allow_outside_root = indexed.get("allow_outside_root") is True
+    try:
+        discovered_paths = discover_from_descriptors(
+            root,
+            descriptors,
+            allow_outside_root=allow_outside_root,
+            require_nonempty=False,
+        )
+    except (OSError, ValueError) as error:
+        return current_by_doc_id, [
+            {
+                "code": "source-discovery-failure",
+                "message": str(error),
+            }
+        ]
 
-    for document in indexed.get("documents", []):
-        stored_path = document.get("path", "")
-        path = resolve_portable_path(root, stored_path)
-        if not path.is_file():
-            failures.append(
-                {
-                    "code": "missing-source-file",
-                    "path": stored_path,
-                    "message": "indexed source file no longer exists",
-                }
-            )
-            continue
+    current_by_path: Dict[str, Dict[str, Any]] = {}
+    for path in discovered_paths:
         try:
-            current = build_document(path, root)
-        except (OSError, UnicodeError) as error:
+            current = build_document(path, root, allow_outside_root)
+        except (OSError, UnicodeError, ValueError) as error:
             failures.append(
                 {
                     "code": "unreadable-source-file",
-                    "path": stored_path,
+                    "path": str(path),
                     "message": str(error),
                 }
             )
             continue
         current_documents.append(current)
+        current_by_path[current["path"]] = current
+
+    indexed_documents = [
+        document
+        for document in indexed.get("documents", [])
+        if isinstance(document, dict) and isinstance(document.get("path"), str)
+    ]
+    indexed_by_path = {
+        document["path"]: document for document in indexed_documents
+    }
+    indexed_paths = set(indexed_by_path)
+    current_paths = set(current_by_path)
+    for stored_path in sorted(current_paths - indexed_paths):
+        failures.append(
+            {
+                "code": "source-membership-added",
+                "path": stored_path,
+                "message": (
+                    "source discovery now includes a Markdown file that was "
+                    "not present when the roadmap was generated"
+                ),
+            }
+        )
+    for stored_path in sorted(indexed_paths - current_paths):
+        failures.append(
+            {
+                "code": "source-membership-removed",
+                "path": stored_path,
+                "message": (
+                    "an indexed Markdown file is no longer returned by the "
+                    "original source discovery inputs"
+                ),
+            }
+        )
+
+    for stored_path in sorted(indexed_paths & current_paths):
+        document = indexed_by_path[stored_path]
+        current = current_by_path[stored_path]
         if current["path"] != stored_path:
             failures.append(
                 {
@@ -108,7 +166,9 @@ def _fresh_index(
                             "message": "indexed section identity changed",
                         }
                     )
-        current_by_doc_id[document["doc_id"]] = current
+        doc_id = document.get("doc_id")
+        if isinstance(doc_id, str):
+            current_by_doc_id[doc_id] = current
 
     actual_digest = _source_set_digest(current_documents)
     if actual_digest != indexed.get("source_set_digest"):

@@ -19,7 +19,9 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
 ### `<capability>`
 
 - Effect: `<introduce|evolve|retire>`
-- Requirement ops: `<ADDED|MODIFIED|REMOVED|RENAMED>`
+- Requirement ops: `<ADDED|MODIFIED|REMOVED|RENAMED>` with exact target names
+- Seed mapping: every ADDED/MODIFIED/RENAMED.to target has one same-name seed; REMOVED has none
+- Rename migration: `<required migration constraint for RENAMED>`
 - Expected base: `<present|absent>` at `<spec-path>`
 
 ## Sizing exception
@@ -53,8 +55,11 @@ For every requirement seed, include separate direct Must Read references.
 - P0 list data: fixture/bootstrap only.
 - P1: interactive list maintenance.
 - High-risk list mutation and capability switches: P1 permission boundary.
+- Structured fixture policy: `list / bootstrap-only / interactive_maintenance=false`.
+- Structured P1 protection: `list-mutation`, `credential-management`, `high-risk-switches`.
 
 ## Freshness resolver
 
-Run `resolve_packet.py`. A non-zero exit requires re-indexing/replanning; do not search for similar
-prose or silently accept a changed main spec.
+Run `resolve_packet.py`. It replays the original source discovery and rejects membership drift.
+A non-zero exit requires re-indexing/replanning; do not search for similar prose or silently
+accept a changed main spec.

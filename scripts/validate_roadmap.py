@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -114,23 +115,22 @@ def _recursive_strings(value: Any) -> Iterable[str]:
             yield from _recursive_strings(nested)
 
 
-def _collect_read_sections(
-    value: Any, sections: Dict[str, Any], result: Dict[str, Set[str]]
-) -> None:
-    if isinstance(value, dict):
-        section_id = value.get("section_id")
-        read_class = value.get("read_class")
-        if (
-            isinstance(section_id, str)
-            and section_id in sections
-            and read_class in READ_CLASSES
-        ):
-            result.setdefault(read_class, set()).add(section_id)
-        for nested in value.values():
-            _collect_read_sections(nested, sections, result)
-    elif isinstance(value, list):
-        for nested in value:
-            _collect_read_sections(nested, sections, result)
+def _reject_unknown(
+    obj: Dict[str, Any],
+    allowed: Set[str],
+    reporter: Reporter,
+    path: str,
+    code: str = "unknown-field",
+) -> bool:
+    unknown = set(obj) - allowed
+    if unknown:
+        reporter.error(
+            code,
+            path,
+            "unsupported fields: {}".format(", ".join(sorted(unknown))),
+        )
+        return False
+    return True
 
 
 def _index_maps(index: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -159,6 +159,7 @@ def validate_refs(
     require_nonempty: bool = True,
     expected_read_class: str = "must-read",
     read_sections: Optional[Dict[str, Set[str]]] = None,
+    registry: Optional[List[Dict[str, str]]] = None,
 ) -> None:
     items = _as_list(refs, reporter, path)
     if require_nonempty and not items:
@@ -168,6 +169,7 @@ def validate_refs(
         if not isinstance(ref, dict):
             reporter.error("type", ref_path, "source reference must be an object")
             continue
+        valid_ref = True
         unknown_keys = set(ref) - {
             "doc_id",
             "section_id",
@@ -177,6 +179,7 @@ def validate_refs(
             "rationale",
         }
         if unknown_keys:
+            valid_ref = False
             reporter.error(
                 "unknown-source-ref-field",
                 ref_path,
@@ -187,20 +190,25 @@ def validate_refs(
         content_sha = _require_text(ref, "content_sha256", reporter, ref_path)
         use_for = _require_text(ref, "use_for", reporter, ref_path)
         read_class = _require_text(ref, "read_class", reporter, ref_path)
-        _require_text(ref, "rationale", reporter, ref_path)
+        rationale = _require_text(ref, "rationale", reporter, ref_path)
+        if not all((doc_id, section_id, content_sha, use_for, read_class, rationale)):
+            valid_ref = False
         if read_class and read_class not in READ_CLASSES:
+            valid_ref = False
             reporter.error(
                 "invalid-read-class",
                 "{}.read_class".format(ref_path),
                 "must be one of {}".format(", ".join(sorted(READ_CLASSES))),
             )
         elif read_class and read_class != expected_read_class:
+            valid_ref = False
             reporter.error(
                 "wrong-read-class",
                 "{}.read_class".format(ref_path),
                 "expected '{}' for this source bucket".format(expected_read_class),
             )
         if use_for and use_for != expected_use:
+            valid_ref = False
             reporter.error(
                 "wrong-source-use",
                 "{}.use_for".format(ref_path),
@@ -208,13 +216,16 @@ def validate_refs(
             )
         document = documents.get(doc_id)
         if not document:
+            valid_ref = False
             reporter.error("unknown-document", "{}.doc_id".format(ref_path), doc_id)
         section_entry = sections.get(section_id)
         if not section_entry:
+            valid_ref = False
             reporter.error("unknown-section", "{}.section_id".format(ref_path), section_id)
             continue
         indexed_document, indexed_section = section_entry
         if doc_id and indexed_document.get("doc_id") != doc_id:
+            valid_ref = False
             reporter.error(
                 "section-document-mismatch",
                 ref_path,
@@ -223,14 +234,25 @@ def validate_refs(
                 ),
             )
         if content_sha and indexed_section.get("content_sha256") != content_sha:
+            valid_ref = False
             reporter.error(
                 "section-digest-mismatch",
                 "{}.content_sha256".format(ref_path),
                 "does not match source-index",
             )
-        used_sections.add(section_id)
-        if read_sections is not None and read_class in READ_CLASSES:
-            read_sections.setdefault(read_class, set()).add(section_id)
+        if valid_ref:
+            used_sections.add(section_id)
+            if read_sections is not None:
+                read_sections.setdefault(read_class, set()).add(section_id)
+            if registry is not None:
+                registry.append(
+                    {
+                        "section_id": section_id,
+                        "read_class": read_class,
+                        "use_for": use_for,
+                        "owner_path": ref_path,
+                    }
+                )
 
 
 def validate_source_contract(
@@ -242,6 +264,7 @@ def validate_source_contract(
     sections: Dict[str, Any],
     used_sections: Set[str],
     read_sections: Dict[str, Set[str]],
+    registry: Optional[List[Dict[str, str]]] = None,
 ) -> None:
     if not isinstance(contract, dict):
         reporter.error("type", path, "must be an object")
@@ -278,6 +301,7 @@ def validate_source_contract(
             require_nonempty=required,
             expected_read_class=read_class,
             read_sections=read_sections,
+            registry=registry,
         )
     notes = _as_list(
         contract.get("resolution_notes"),
@@ -358,6 +382,22 @@ def validate_outline(
 ) -> Dict[str, Any]:
     reporter = Reporter()
     _, sections = _index_maps(source_index)
+    _reject_unknown(
+        outline,
+        {
+            "schema_version",
+            "kind",
+            "anonymous_id",
+            "source_set_digest",
+            "openspec",
+            "main_specs_mode",
+            "capabilities",
+            "changes",
+            "coverage_summary",
+        },
+        reporter,
+        "$",
+    )
     if outline.get("schema_version") != "1.0":
         reporter.error("schema-version", "schema_version", "expected '1.0'")
     if outline.get("kind") != "openspec-roadmap-outline":
@@ -391,6 +431,7 @@ def validate_outline(
     if not isinstance(openspec, dict):
         reporter.error("type", "openspec", "must be an object")
         openspec = {}
+    _reject_unknown(openspec, {"version", "schema"}, reporter, "openspec")
     _require_text(openspec, "version", reporter, "openspec")
     _require_text(openspec, "schema", reporter, "openspec")
     if outline.get("main_specs_mode") not in {
@@ -411,6 +452,12 @@ def validate_outline(
         if not isinstance(capability, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            capability,
+            {"id", "title", "purpose", "lifecycle", "introduced_by"},
+            reporter,
+            path,
+        )
         capability_id = _require_text(capability, "id", reporter, path)
         _require_kebab(capability_id, reporter, "{}.id".format(path))
         _require_text(capability, "title", reporter, path)
@@ -453,6 +500,21 @@ def validate_outline(
         if not isinstance(change, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            change,
+            {
+                "name",
+                "order",
+                "intent",
+                "stage",
+                "depends_on",
+                "capability_impacts",
+                "evidence_sections",
+                "sizing_exception",
+            },
+            reporter,
+            path,
+        )
         name = _require_text(change, "name", reporter, path)
         _require_kebab(name, reporter, "{}.name".format(path))
         _require_text(change, "intent", reporter, path)
@@ -562,6 +624,12 @@ def validate_outline(
                     "four or five capabilities require an exception",
                 )
             else:
+                _reject_unknown(
+                    exception,
+                    {"rationale", "validation_strategy"},
+                    reporter,
+                    "{}.sizing_exception".format(path),
+                )
                 _require_text(exception, "rationale", reporter, path)
                 strategy = _as_list(
                     exception.get("validation_strategy"),
@@ -582,6 +650,12 @@ def validate_outline(
             if not isinstance(impact, dict):
                 reporter.error("type", impact_path, "must be an object")
                 continue
+            _reject_unknown(
+                impact,
+                {"capability", "capability_effect", "requirement_ops"},
+                reporter,
+                impact_path,
+            )
             capability_id = _require_text(
                 impact, "capability", reporter, impact_path
             )
@@ -626,11 +700,14 @@ def validate_outline(
                 reporter.error(
                     "introduce-op-mismatch", impact_path, "only ADDED is valid"
                 )
-            if effect == "retire" and "REMOVED" not in operations:
+            if effect == "retire" and (
+                not operations
+                or any(operation != "REMOVED" for operation in operations)
+            ):
                 reporter.error(
                     "retire-op-mismatch",
                     impact_path,
-                    "retire requires REMOVED",
+                    "retire may contain only REMOVED",
                 )
             cap_history.setdefault(capability_id, []).append(
                 (order, name, effect)
@@ -723,6 +800,12 @@ def validate_outline(
     if not isinstance(coverage, dict):
         reporter.error("type", "coverage_summary", "must be an object")
         coverage = {}
+    _reject_unknown(
+        coverage,
+        set(COVERAGE_CLASSES) | {"capability_links"},
+        reporter,
+        "coverage_summary",
+    )
     category_sets: Dict[str, Set[str]] = {}
     for category in COVERAGE_CLASSES:
         values = _as_list(
@@ -905,6 +988,19 @@ def validate_selection_evidence(
     if not isinstance(evidence, dict):
         reporter.error("type", "selection_evidence", "must be an object")
         return
+    _reject_unknown(
+        evidence,
+        {
+            "protocol",
+            "outlines",
+            "validations",
+            "evaluation",
+            "winner",
+            "borrow_record",
+        },
+        reporter,
+        "selection_evidence",
+    )
     if evidence.get("protocol") != "anonymous-outline-v1":
         reporter.error(
             "selection-protocol",
@@ -956,6 +1052,12 @@ def validate_selection_evidence(
         if not isinstance(validation, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            validation,
+            {"anonymous_id", "outline_sha256", "report"},
+            reporter,
+            path,
+        )
         anonymous_id = _require_text(
             validation, "anonymous_id", reporter, path
         )
@@ -992,6 +1094,21 @@ def validate_selection_evidence(
             "type", "selection_evidence.evaluation", "must be an object"
         )
         evaluation = {}
+    _reject_unknown(
+        evaluation,
+        {
+            "schema_version",
+            "kind",
+            "provenance",
+            "candidates",
+            "selected_candidate",
+            "selection_rationale",
+            "required_corrections",
+            "confidence",
+        },
+        reporter,
+        "selection_evidence.evaluation",
+    )
     if evaluation.get("kind") != "blind-outline-evaluation":
         reporter.error(
             "evaluation-kind",
@@ -1017,9 +1134,32 @@ def validate_selection_evidence(
         if not isinstance(candidate, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            candidate,
+            {
+                "anonymous_id",
+                "vetoes",
+                "scores",
+                "weighted_total",
+                "strengths",
+                "weaknesses",
+                "required_corrections",
+                "coverage_risk",
+                "lifecycle_risk",
+                "forward_test",
+            },
+            reporter,
+            path,
+        )
         anonymous_id = _require_text(
             candidate, "anonymous_id", reporter, path
         )
+        if anonymous_id in candidate_by_id:
+            reporter.error(
+                "duplicate-evaluation-candidate",
+                "{}.anonymous_id".format(path),
+                anonymous_id,
+            )
         candidate_by_id[anonymous_id] = candidate
         vetoes = _as_list(
             candidate.get("vetoes"), reporter, "{}.vetoes".format(path)
@@ -1028,6 +1168,12 @@ def validate_selection_evidence(
         if not isinstance(scores, dict):
             reporter.error("type", "{}.scores".format(path), "must be an object")
             scores = {}
+        _reject_unknown(
+            scores,
+            set(weights),
+            reporter,
+            "{}.scores".format(path),
+        )
         weighted_total = 0.0
         for dimension, weight in weights.items():
             score = scores.get(dimension)
@@ -1093,11 +1239,29 @@ def validate_selection_evidence(
             "selection_evidence.evaluation.selected_candidate",
             "the winner cannot have a veto",
         )
+    if selected and selected not in candidate_by_id:
+        reporter.error(
+            "unknown-selected-candidate",
+            "selection_evidence.evaluation.selected_candidate",
+            "must identify one evaluated candidate",
+        )
+    if selected and selected not in outline_by_id:
+        reporter.error(
+            "selected-outline-missing",
+            "selection_evidence.evaluation.selected_candidate",
+            "must identify one preserved outline",
+        )
 
     winner = evidence.get("winner")
     if not isinstance(winner, dict):
         reporter.error("type", "selection_evidence.winner", "must be an object")
         winner = {}
+    _reject_unknown(
+        winner,
+        {"anonymous_id", "outline_sha256", "expansion_verified"},
+        reporter,
+        "selection_evidence.winner",
+    )
     winner_id = _require_text(
         winner, "anonymous_id", reporter, "selection_evidence.winner"
     )
@@ -1107,10 +1271,31 @@ def validate_selection_evidence(
             "selection_evidence.winner.anonymous_id",
             "must match evaluation.selected_candidate",
         )
+    if winner_id and winner_id not in candidate_by_id:
+        reporter.error(
+            "unknown-winner-candidate",
+            "selection_evidence.winner.anonymous_id",
+            "must identify one evaluated candidate",
+        )
+    if winner_id and winner_id not in outline_by_id:
+        reporter.error(
+            "unknown-winner-outline",
+            "selection_evidence.winner.anonymous_id",
+            "must identify one preserved outline",
+        )
+    winner_digest = winner.get("outline_sha256")
+    if not isinstance(winner_digest, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", winner_digest
+    ):
+        reporter.error(
+            "winner-outline-digest-format",
+            "selection_evidence.winner.outline_sha256",
+            "must be a lowercase 64-character SHA-256",
+        )
     winner_outline = outline_by_id.get(winner_id)
     if winner_outline:
         expected_digest = _canonical_digest(winner_outline)
-        if winner.get("outline_sha256") != expected_digest:
+        if winner_digest != expected_digest:
             reporter.error(
                 "winner-outline-digest",
                 "selection_evidence.winner.outline_sha256",
@@ -1140,6 +1325,18 @@ def validate_selection_evidence(
         if not isinstance(borrowed, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            borrowed,
+            {
+                "from_candidate",
+                "mechanism",
+                "evidence",
+                "applied_to",
+                "revalidated",
+            },
+            reporter,
+            path,
+        )
         source_candidate = _require_text(
             borrowed, "from_candidate", reporter, path
         )
@@ -1164,11 +1361,177 @@ def validate_roadmap(
     roadmap: Dict[str, Any], source_index: Dict[str, Any], strict: bool = False
 ) -> Dict[str, Any]:
     reporter = Reporter()
+    _reject_unknown(
+        roadmap,
+        {
+            "schema_version",
+            "kind",
+            "roadmap_id",
+            "title",
+            "lens",
+            "planning_profile",
+            "stage_order",
+            "openspec",
+            "main_specs_baseline",
+            "source_set_digest",
+            "source_authority",
+            "capabilities",
+            "changes",
+            "enablers",
+            "milestones",
+            "deferred",
+            "phase_guardrails",
+            "coverage",
+            "selection_evidence",
+        },
+        reporter,
+        "$",
+    )
+    _reject_unknown(
+        source_index,
+        {
+            "schema_version",
+            "kind",
+            "project_root",
+            "allow_outside_root",
+            "source_inputs",
+            "source_set_digest",
+            "documents",
+            "aliases",
+            "warnings",
+            "index_digest",
+        },
+        reporter,
+        "source-index",
+    )
+    if source_index.get("schema_version") != "1.1":
+        reporter.error(
+            "source-index-schema-version",
+            "source-index.schema_version",
+            "expected '1.1'",
+        )
+    if source_index.get("kind") != "source-index":
+        reporter.error(
+            "source-index-kind",
+            "source-index.kind",
+            "expected 'source-index'",
+        )
+    stable_index = {
+        key: value
+        for key, value in source_index.items()
+        if key not in {"project_root", "index_digest"}
+    }
+    if source_index.get("index_digest") != _canonical_digest(stable_index):
+        reporter.error(
+            "source-index-digest",
+            "source-index.index_digest",
+            "does not match the canonical source-index payload",
+        )
+    allow_outside_root = source_index.get("allow_outside_root")
+    if not isinstance(allow_outside_root, bool):
+        reporter.error(
+            "source-index-outside-root-policy",
+            "source-index.allow_outside_root",
+            "must be a boolean",
+        )
+    source_inputs = source_index.get("source_inputs")
+    if not isinstance(source_inputs, list) or not source_inputs:
+        reporter.error(
+            "source-input-descriptors-missing",
+            "source-index.source_inputs",
+            "must preserve at least one original discovery input",
+        )
+    else:
+        for descriptor_index, descriptor in enumerate(source_inputs):
+            descriptor_path = "source-index.source_inputs[{}]".format(
+                descriptor_index
+            )
+            if not isinstance(descriptor, dict):
+                reporter.error("type", descriptor_path, "must be an object")
+                continue
+            kind = descriptor.get("kind")
+            allowed_descriptor_fields = (
+                {"kind", "path", "pattern", "portable"}
+                if kind == "directory"
+                else {"kind", "path", "portable"}
+                if kind == "file"
+                else {"kind", "pattern", "portable"}
+                if kind == "glob"
+                else {"kind"}
+            )
+            _reject_unknown(
+                descriptor,
+                allowed_descriptor_fields,
+                reporter,
+                descriptor_path,
+            )
+            if kind not in {"directory", "file", "glob"}:
+                reporter.error(
+                    "source-input-kind",
+                    "{}.kind".format(descriptor_path),
+                    "must be directory, file, or glob",
+                )
+                continue
+            if descriptor.get("portable") is not (
+                kind == "glob"
+                or (
+                    isinstance(descriptor.get("path"), str)
+                    and not Path(descriptor["path"]).is_absolute()
+                )
+            ):
+                reporter.error(
+                    "source-input-portability",
+                    "{}.portable".format(descriptor_path),
+                    "does not match the descriptor path/pattern",
+                )
+            if kind in {"directory", "file"}:
+                stored_path = descriptor.get("path")
+                if not isinstance(stored_path, str) or not stored_path:
+                    reporter.error(
+                        "source-input-path",
+                        "{}.path".format(descriptor_path),
+                        "must be non-empty text",
+                    )
+                elif (
+                    Path(stored_path).is_absolute()
+                    and allow_outside_root is not True
+                ) or (
+                    not Path(stored_path).is_absolute()
+                    and ".." in Path(stored_path).parts
+                ):
+                    reporter.error(
+                        "unsafe-source-input-path",
+                        "{}.path".format(descriptor_path),
+                        "absolute paths need opt-in and relative paths cannot contain '..'",
+                    )
+                if (
+                    kind == "directory"
+                    and descriptor.get("pattern") != "**/*.md"
+                ):
+                    reporter.error(
+                        "source-input-pattern",
+                        "{}.pattern".format(descriptor_path),
+                        "directory descriptors must use **/*.md",
+                    )
+            else:
+                pattern = descriptor.get("pattern")
+                if (
+                    not isinstance(pattern, str)
+                    or not pattern
+                    or Path(pattern).is_absolute()
+                    or ".." in Path(pattern).parts
+                ):
+                    reporter.error(
+                        "unsafe-source-input-pattern",
+                        "{}.pattern".format(descriptor_path),
+                        "must be a non-empty project-relative pattern without '..'",
+                    )
     documents, sections = _index_maps(source_index)
     used_sections: Set[str] = set()
     read_sections: Dict[str, Set[str]] = {
         read_class: set() for read_class in READ_CLASSES
     }
+    provenance_registry: List[Dict[str, str]] = []
 
     if roadmap.get("schema_version") != "1.1":
         reporter.error("schema-version", "schema_version", "expected '1.1'")
@@ -1182,11 +1545,49 @@ def validate_roadmap(
     lens = _require_text(roadmap, "lens", reporter, "$")
     if lens and lens not in {"vertical-slice", "capability-first", "risk-first", "hybrid"}:
         reporter.warning("unknown-lens", "lens", "use a documented candidate lens")
+    planning_profile = _require_text(
+        roadmap, "planning_profile", reporter, "$"
+    )
+    if planning_profile not in {"generic", "decision-engine"}:
+        reporter.error(
+            "planning-profile",
+            "planning_profile",
+            "must be 'generic' or 'decision-engine'",
+        )
+    stage_order_values = _as_list(
+        roadmap.get("stage_order"), reporter, "stage_order"
+    )
+    stage_order: List[str] = []
+    for stage_index, stage in enumerate(stage_order_values):
+        if not isinstance(stage, str) or not stage.strip():
+            reporter.error(
+                "invalid-stage",
+                "stage_order[{}]".format(stage_index),
+                "must be non-empty text",
+            )
+            continue
+        stage = stage.strip()
+        if stage in stage_order:
+            reporter.error(
+                "duplicate-stage",
+                "stage_order[{}]".format(stage_index),
+                stage,
+            )
+            continue
+        stage_order.append(stage)
+    if not stage_order:
+        reporter.error(
+            "missing-stage-order",
+            "stage_order",
+            "must declare at least one ordered delivery stage",
+        )
+    stage_positions = {stage: index for index, stage in enumerate(stage_order)}
 
     openspec = roadmap.get("openspec")
     if not isinstance(openspec, dict):
         reporter.error("type", "openspec", "must be an object")
         openspec = {}
+    _reject_unknown(openspec, {"version", "schema"}, reporter, "openspec")
     _require_text(openspec, "version", reporter, "openspec")
     schema = _require_text(openspec, "schema", reporter, "openspec")
 
@@ -1194,6 +1595,18 @@ def validate_roadmap(
     if not isinstance(main_specs, dict):
         reporter.error("type", "main_specs_baseline", "must be an object")
         main_specs = {}
+    _reject_unknown(
+        main_specs,
+        {
+            "mode",
+            "spec_root",
+            "on_mismatch",
+            "required_checks",
+            "captured_at",
+        },
+        reporter,
+        "main_specs_baseline",
+    )
     main_specs_mode = _require_text(
         main_specs, "mode", reporter, "main_specs_baseline"
     )
@@ -1253,6 +1666,9 @@ def validate_roadmap(
         if not isinstance(item, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            item, {"doc_id", "rank", "scope", "rationale"}, reporter, path
+        )
         doc_id = _require_text(item, "doc_id", reporter, path)
         _require_text(item, "scope", reporter, path)
         _require_text(item, "rationale", reporter, path)
@@ -1273,6 +1689,21 @@ def validate_roadmap(
         if not isinstance(capability, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            capability,
+            {
+                "id",
+                "title",
+                "purpose",
+                "lifecycle",
+                "introduced_by",
+                "includes",
+                "excludes",
+                "source_refs",
+            },
+            reporter,
+            path,
+        )
         cap_id = _require_text(capability, "id", reporter, path)
         _require_kebab(cap_id, reporter, "{}.id".format(path))
         if cap_id in capabilities:
@@ -1318,6 +1749,7 @@ def validate_roadmap(
             sections,
             used_sections,
             read_sections=read_sections,
+            registry=provenance_registry,
         )
 
     changes_list = _as_list(roadmap.get("changes"), reporter, "changes")
@@ -1332,6 +1764,28 @@ def validate_roadmap(
         if not isinstance(change, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            change,
+            {
+                "name",
+                "kind",
+                "order",
+                "title",
+                "intent",
+                "stage",
+                "depends_on",
+                "capability_impacts",
+                "sizing_exception",
+                "scope",
+                "enablers",
+                "artifact_brief",
+                "verification",
+                "risks",
+                "open_questions",
+            },
+            reporter,
+            path,
+        )
         name = _require_text(change, "name", reporter, path)
         _require_kebab(name, reporter, "{}.name".format(path))
         if name in changes:
@@ -1346,7 +1800,13 @@ def validate_roadmap(
             )
         _require_text(change, "title", reporter, path)
         _require_text(change, "intent", reporter, path)
-        _require_text(change, "stage", reporter, path)
+        change_stage = _require_text(change, "stage", reporter, path)
+        if change_stage and change_stage not in stage_positions:
+            reporter.error(
+                "unknown-stage",
+                "{}.stage".format(path),
+                "must appear in stage_order",
+            )
         order = change.get("order")
         if not isinstance(order, int) or order < 1:
             reporter.error("invalid-order", "{}.order".format(path), "must be a positive integer")
@@ -1431,11 +1891,23 @@ def validate_roadmap(
         )
         touched: List[str] = []
         seen_impacts: Set[str] = set()
+        impact_by_capability: Dict[str, Dict[str, Any]] = {}
         for impact_index, impact in enumerate(impacts):
             impact_path = "{}.capability_impacts[{}]".format(path, impact_index)
             if not isinstance(impact, dict):
                 reporter.error("type", impact_path, "must be an object")
                 continue
+            _reject_unknown(
+                impact,
+                {
+                    "capability",
+                    "capability_effect",
+                    "requirement_ops",
+                    "expected_base",
+                },
+                reporter,
+                impact_path,
+            )
             capability_id = _require_text(
                 impact, "capability", reporter, impact_path
             )
@@ -1458,6 +1930,7 @@ def validate_roadmap(
                 )
             seen_impacts.add(capability_id)
             touched.append(capability_id)
+            impact_by_capability[capability_id] = impact
             if capability_id not in capabilities:
                 reporter.error(
                     "unknown-capability",
@@ -1496,7 +1969,15 @@ def validate_roadmap(
                 if op_name == "RENAMED":
                     _require_text(operation, "from", reporter, op_path)
                     _require_text(operation, "to", reporter, op_path)
-                    allowed_op_keys = {"op", "from", "to"}
+                    _require_text(
+                        operation, "migration_constraint", reporter, op_path
+                    )
+                    allowed_op_keys = {
+                        "op",
+                        "from",
+                        "to",
+                        "migration_constraint",
+                    }
                 else:
                     _require_text(operation, "requirement", reporter, op_path)
                     allowed_op_keys = {"op", "requirement"}
@@ -1517,11 +1998,13 @@ def validate_roadmap(
                     "{}.requirement_ops".format(impact_path),
                     "introduce impacts may contain only ADDED operations",
                 )
-            if effect == "retire" and "REMOVED" not in op_names:
+            if effect == "retire" and (
+                not op_names or any(op_name != "REMOVED" for op_name in op_names)
+            ):
                 reporter.error(
                     "retire-op-mismatch",
                     "{}.requirement_ops".format(impact_path),
-                    "retire impacts require at least one REMOVED operation",
+                    "retire impacts may contain only REMOVED operations",
                 )
 
             expected_base = impact.get("expected_base")
@@ -1532,6 +2015,12 @@ def validate_roadmap(
                     "must be an object",
                 )
                 expected_base = {}
+            _reject_unknown(
+                expected_base,
+                {"state", "spec_path", "sha256"},
+                reporter,
+                "{}.expected_base".format(impact_path),
+            )
             expected_state = _require_text(
                 expected_base,
                 "state",
@@ -1608,6 +2097,12 @@ def validate_roadmap(
                     "changes touching four or five capabilities require an explicit exception",
                 )
             else:
+                _reject_unknown(
+                    sizing_exception,
+                    {"rationale", "validation_strategy"},
+                    reporter,
+                    "{}.sizing_exception".format(path),
+                )
                 _require_text(
                     sizing_exception,
                     "rationale",
@@ -1633,6 +2128,9 @@ def validate_roadmap(
         if not isinstance(scope, dict):
             reporter.error("type", "{}.scope".format(path), "must be an object")
             scope = {}
+        _reject_unknown(
+            scope, {"in", "out"}, reporter, "{}.scope".format(path)
+        )
         if not _as_list(scope.get("in"), reporter, "{}.scope.in".format(path)):
             reporter.error("empty-scope", "{}.scope.in".format(path), "must not be empty")
         if not _as_list(scope.get("out"), reporter, "{}.scope.out".format(path)):
@@ -1642,6 +2140,12 @@ def validate_roadmap(
         if not isinstance(artifact_brief, dict):
             reporter.error("type", "{}.artifact_brief".format(path), "must be an object")
             artifact_brief = {}
+        _reject_unknown(
+            artifact_brief,
+            {"proposal", "specs", "design", "tasks"},
+            reporter,
+            "{}.artifact_brief".format(path),
+        )
         proposal = artifact_brief.get("proposal", {})
         design = artifact_brief.get("design", {})
         tasks = artifact_brief.get("tasks", {})
@@ -1654,6 +2158,18 @@ def validate_roadmap(
             if not isinstance(artifact, dict):
                 reporter.error("type", artifact_path, "must be an object")
                 artifact = {}
+            _reject_unknown(
+                artifact,
+                (
+                    {"must_state", "source_contract"}
+                    if artifact_name == "proposal"
+                    else {"decisions", "source_contract"}
+                    if artifact_name == "design"
+                    else {"acceptance", "source_contract"}
+                ),
+                reporter,
+                artifact_path,
+            )
             validate_source_contract(
                 artifact.get("source_contract"),
                 artifact_name,
@@ -1663,6 +2179,7 @@ def validate_roadmap(
                 sections,
                 used_sections,
                 read_sections,
+                provenance_registry,
             )
         specs = _as_list(
             artifact_brief.get("specs"), reporter, "{}.artifact_brief.specs".format(path)
@@ -1674,6 +2191,12 @@ def validate_roadmap(
             if not isinstance(spec, dict):
                 reporter.error("type", spec_path, "must be an object")
                 continue
+            _reject_unknown(
+                spec,
+                {"capability", "source_contract", "requirement_seeds"},
+                reporter,
+                spec_path,
+            )
             cap_id = _require_text(spec, "capability", reporter, spec_path)
             spec_caps.append(cap_id)
             validate_source_contract(
@@ -1685,25 +2208,34 @@ def validate_roadmap(
                 sections,
                 used_sections,
                 read_sections,
+                provenance_registry,
             )
             seeds = _as_list(
                 spec.get("requirement_seeds"),
                 reporter,
                 "{}.requirement_seeds".format(spec_path),
             )
-            if not seeds:
-                reporter.error(
-                    "missing-requirement-seed",
-                    "{}.requirement_seeds".format(spec_path),
-                    "each capability needs at least one behavioral seed",
-                )
+            seed_names: List[str] = []
             for seed_index, seed in enumerate(seeds):
                 seed_path = "{}.requirement_seeds[{}]".format(spec_path, seed_index)
                 if not isinstance(seed, dict):
                     reporter.error("type", seed_path, "must be an object")
                     continue
+                _reject_unknown(
+                    seed,
+                    {
+                        "name",
+                        "behavior",
+                        "scenario_obligations",
+                        "source_refs",
+                    },
+                    reporter,
+                    seed_path,
+                )
                 seed_count += 1
-                _require_text(seed, "name", reporter, seed_path)
+                seed_name = _require_text(seed, "name", reporter, seed_path)
+                if seed_name:
+                    seed_names.append(seed_name)
                 _require_text(seed, "behavior", reporter, seed_path)
                 scenarios = _as_list(
                     seed.get("scenario_obligations"),
@@ -1726,6 +2258,63 @@ def validate_roadmap(
                     used_sections,
                     expected_read_class="must-read",
                     read_sections=read_sections,
+                    registry=provenance_registry,
+                )
+            impact = impact_by_capability.get(cap_id, {})
+            effect = impact.get("capability_effect")
+            expected_targets: List[str] = []
+            for operation in impact.get("requirement_ops", []):
+                if not isinstance(operation, dict):
+                    continue
+                op_name = operation.get("op")
+                if op_name in {"ADDED", "MODIFIED"}:
+                    target = operation.get("requirement")
+                elif op_name == "RENAMED":
+                    target = operation.get("to")
+                else:
+                    target = None
+                if isinstance(target, str) and target:
+                    expected_targets.append(target)
+            duplicate_targets = sorted(
+                name
+                for name, count in Counter(expected_targets).items()
+                if count > 1
+            )
+            if duplicate_targets:
+                reporter.error(
+                    "duplicate-requirement-op-target",
+                    "{}.capability_impacts".format(path),
+                    "operation targets must be unique: {}".format(
+                        ", ".join(duplicate_targets)
+                    ),
+                )
+            expected_counter = Counter(set(expected_targets))
+            seed_counter = Counter(seed_names)
+            if effect == "retire" and seed_names:
+                reporter.error(
+                    "retire-requirement-seeds",
+                    "{}.requirement_seeds".format(spec_path),
+                    "retired capabilities must not create replacement seeds",
+                )
+            missing_seed_targets = sorted(
+                (expected_counter - seed_counter).elements()
+            )
+            if missing_seed_targets:
+                reporter.error(
+                    "requirement-op-seed-missing",
+                    "{}.requirement_seeds".format(spec_path),
+                    "missing one same-name seed for: {}".format(
+                        ", ".join(missing_seed_targets)
+                    ),
+                )
+            extra_seed_names = sorted((seed_counter - expected_counter).elements())
+            if extra_seed_names:
+                reporter.error(
+                    "seed-without-requirement-op",
+                    "{}.requirement_seeds".format(spec_path),
+                    "seeds must map one-to-one to ADDED, MODIFIED, or RENAMED.to: {}".format(
+                        ", ".join(extra_seed_names)
+                    ),
                 )
         if set(spec_caps) != set(touched) or len(spec_caps) != len(set(spec_caps)):
             reporter.error(
@@ -1838,6 +2427,12 @@ def validate_roadmap(
         if not isinstance(enabler, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            enabler,
+            {"id", "title", "outcome", "supports_changes", "source_refs"},
+            reporter,
+            path,
+        )
         enabler_id = _require_text(enabler, "id", reporter, path)
         _require_kebab(enabler_id, reporter, "{}.id".format(path))
         if enabler_id in enablers:
@@ -1868,6 +2463,7 @@ def validate_roadmap(
             sections,
             used_sections,
             read_sections=read_sections,
+            registry=provenance_registry,
         )
 
     for change_name, change in changes.items():
@@ -1892,6 +2488,20 @@ def validate_roadmap(
         if not isinstance(milestone, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            milestone,
+            {
+                "id",
+                "title",
+                "stage",
+                "outcome",
+                "changes",
+                "verification",
+                "source_refs",
+            },
+            reporter,
+            path,
+        )
         milestone_id = _require_text(milestone, "id", reporter, path)
         _require_kebab(milestone_id, reporter, "{}.id".format(path))
         if milestone_id in milestone_ids:
@@ -1902,7 +2512,13 @@ def validate_roadmap(
                 "kind-id-collision", "{}.id".format(path), milestone_id
             )
         _require_text(milestone, "title", reporter, path)
-        _require_text(milestone, "stage", reporter, path)
+        milestone_stage = _require_text(milestone, "stage", reporter, path)
+        if milestone_stage and milestone_stage not in stage_positions:
+            reporter.error(
+                "unknown-stage",
+                "{}.stage".format(path),
+                "must appear in stage_order",
+            )
         _require_text(milestone, "outcome", reporter, path)
         milestone_changes = _as_list(
             milestone.get("changes"), reporter, "{}.changes".format(path)
@@ -1931,6 +2547,7 @@ def validate_roadmap(
             sections,
             used_sections,
             read_sections=read_sections,
+            registry=provenance_registry,
         )
 
     deferred_list = _as_list(roadmap.get("deferred"), reporter, "deferred")
@@ -1939,6 +2556,12 @@ def validate_roadmap(
         if not isinstance(deferred, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            deferred,
+            {"id", "title", "reason", "source_refs"},
+            reporter,
+            path,
+        )
         deferred_id = _require_text(deferred, "id", reporter, path)
         _require_kebab(deferred_id, reporter, "{}.id".format(path))
         _require_text(deferred, "title", reporter, path)
@@ -1953,20 +2576,67 @@ def validate_roadmap(
             used_sections,
             expected_read_class="negative-and-deferred-read",
             read_sections=read_sections,
+            registry=provenance_registry,
         )
 
     phase_guardrails = _as_list(
         roadmap.get("phase_guardrails"), reporter, "phase_guardrails"
     )
+    guardrails_by_id: Dict[str, Dict[str, Any]] = {}
     for index, guardrail in enumerate(phase_guardrails):
         path = "phase_guardrails[{}]".format(index)
         if not isinstance(guardrail, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            guardrail,
+            {
+                "id",
+                "current_stage",
+                "deferred_stage",
+                "allowed",
+                "deferred",
+                "high_risk_permissions",
+                "fixture_policy",
+                "permission_boundary",
+                "source_refs",
+            },
+            reporter,
+            path,
+        )
         guardrail_id = _require_text(guardrail, "id", reporter, path)
         _require_kebab(guardrail_id, reporter, "{}.id".format(path))
-        _require_text(guardrail, "current_stage", reporter, path)
-        _require_text(guardrail, "deferred_stage", reporter, path)
+        if guardrail_id in guardrails_by_id:
+            reporter.error(
+                "duplicate-phase-guardrail", "{}.id".format(path), guardrail_id
+            )
+        guardrails_by_id[guardrail_id] = guardrail
+        current_stage = _require_text(
+            guardrail, "current_stage", reporter, path
+        )
+        deferred_stage = _require_text(
+            guardrail, "deferred_stage", reporter, path
+        )
+        for stage_key, stage_value in (
+            ("current_stage", current_stage),
+            ("deferred_stage", deferred_stage),
+        ):
+            if stage_value and stage_value not in stage_positions:
+                reporter.error(
+                    "unknown-stage",
+                    "{}.{}".format(path, stage_key),
+                    "must appear in stage_order",
+                )
+        if (
+            current_stage in stage_positions
+            and deferred_stage in stage_positions
+            and stage_positions[deferred_stage] <= stage_positions[current_stage]
+        ):
+            reporter.error(
+                "invalid-stage-boundary",
+                path,
+                "deferred_stage must occur strictly after current_stage",
+            )
         for key in ("allowed", "deferred", "high_risk_permissions"):
             values = _as_list(
                 guardrail.get(key), reporter, "{}.{}".format(path, key)
@@ -1979,6 +2649,34 @@ def validate_roadmap(
                     "{}.{}".format(path, key),
                     "must contain at least one explicit boundary statement",
                 )
+        fixture_policy = guardrail.get("fixture_policy")
+        if fixture_policy is not None:
+            if not isinstance(fixture_policy, dict):
+                reporter.error(
+                    "type", "{}.fixture_policy".format(path), "must be an object"
+                )
+            else:
+                _reject_unknown(
+                    fixture_policy,
+                    {"resource", "mode", "interactive_maintenance"},
+                    reporter,
+                    "{}.fixture_policy".format(path),
+                )
+        permission_boundary = guardrail.get("permission_boundary")
+        if permission_boundary is not None:
+            if not isinstance(permission_boundary, dict):
+                reporter.error(
+                    "type",
+                    "{}.permission_boundary".format(path),
+                    "must be an object",
+                )
+            else:
+                _reject_unknown(
+                    permission_boundary,
+                    {"stage", "protected_operations"},
+                    reporter,
+                    "{}.permission_boundary".format(path),
+                )
         validate_refs(
             guardrail.get("source_refs"),
             "deferred",
@@ -1989,24 +2687,102 @@ def validate_roadmap(
             used_sections,
             expected_read_class="negative-and-deferred-read",
             read_sections=read_sections,
+            registry=provenance_registry,
         )
+
+    if planning_profile == "decision-engine":
+        decision_guardrail = guardrails_by_id.get("p0-list-fixture-boundary")
+        if not decision_guardrail:
+            reporter.error(
+                "missing-decision-engine-boundary",
+                "phase_guardrails",
+                "decision-engine planning requires p0-list-fixture-boundary",
+            )
+        else:
+            boundary_path = "phase_guardrails.p0-list-fixture-boundary"
+            if (
+                decision_guardrail.get("current_stage") != "p0"
+                or decision_guardrail.get("deferred_stage") != "p1"
+            ):
+                reporter.error(
+                    "decision-engine-stage-boundary",
+                    boundary_path,
+                    "must use current_stage p0 and deferred_stage p1",
+                )
+            fixture_policy = decision_guardrail.get("fixture_policy")
+            if not isinstance(fixture_policy, dict) or (
+                fixture_policy.get("resource") != "list"
+                or fixture_policy.get("mode") != "bootstrap-only"
+                or fixture_policy.get("interactive_maintenance") is not False
+            ):
+                reporter.error(
+                    "decision-engine-fixture-policy",
+                    "{}.fixture_policy".format(boundary_path),
+                    "must fix list resources to bootstrap-only with interactive_maintenance false",
+                )
+            permission_boundary = decision_guardrail.get(
+                "permission_boundary"
+            )
+            required_operations = {
+                "list-mutation",
+                "credential-management",
+                "high-risk-switches",
+            }
+            protected_operations = (
+                permission_boundary.get("protected_operations")
+                if isinstance(permission_boundary, dict)
+                else None
+            )
+            if (
+                not isinstance(permission_boundary, dict)
+                or permission_boundary.get("stage") != "p1"
+                or not isinstance(protected_operations, list)
+                or not all(
+                    isinstance(operation, str)
+                    for operation in protected_operations
+                )
+                or not required_operations.issubset(set(protected_operations))
+            ):
+                reporter.error(
+                    "decision-engine-permission-boundary",
+                    "{}.permission_boundary".format(boundary_path),
+                    "p1 must protect list-mutation, credential-management, and high-risk-switches",
+                )
 
     coverage = roadmap.get("coverage")
     if not isinstance(coverage, dict):
         reporter.error("type", "coverage", "must be an object")
         coverage = {}
+    _reject_unknown(
+        coverage, {"assignments", "notes"}, reporter, "coverage"
+    )
     _as_list(coverage.get("notes"), reporter, "coverage.notes")
-    _collect_read_sections(roadmap, sections, read_sections)
     assignments = _as_list(
         coverage.get("assignments"), reporter, "coverage.assignments"
     )
     assignments_by_section: Dict[str, Dict[str, Any]] = {}
     touched_capabilities = set(cap_history)
+    provenance_classes_by_section: Dict[str, Set[str]] = {}
+    for entry in provenance_registry:
+        provenance_classes_by_section.setdefault(
+            entry["section_id"], set()
+        ).add(entry["read_class"])
+    expected_class_by_coverage = {
+        "required": "must-read",
+        "related": "related-read",
+        "deferred": "negative-and-deferred-read",
+    }
     for index, assignment in enumerate(assignments):
         path = "coverage.assignments[{}]".format(index)
         if not isinstance(assignment, dict):
             reporter.error("type", path, "must be an object")
             continue
+        _reject_unknown(
+            assignment,
+            {"section_id", "classification", "capabilities", "rationale"},
+            reporter,
+            path,
+        )
         section_id = _require_text(assignment, "section_id", reporter, path)
         classification = _require_text(
             assignment, "classification", reporter, path
@@ -2043,6 +2819,25 @@ def validate_roadmap(
                     "{}.capabilities".format(path),
                     str(capability_id),
                 )
+        actual_read_classes = provenance_classes_by_section.get(
+            section_id, set()
+        )
+        expected_read_class = expected_class_by_coverage.get(classification)
+        expected_read_classes = (
+            {expected_read_class} if expected_read_class else set()
+        )
+        if classification in COVERAGE_CLASSES and (
+            actual_read_classes != expected_read_classes
+        ):
+            reporter.error(
+                "coverage-read-class-conflict",
+                path,
+                "classification '{}' requires exactly {}; validated provenance has {}".format(
+                    classification,
+                    sorted(expected_read_classes),
+                    sorted(actual_read_classes),
+                ),
+            )
         if classification == "required":
             if not set(linked_capabilities) & touched_capabilities:
                 reporter.error(
@@ -2050,44 +2845,12 @@ def validate_roadmap(
                     "{}.capabilities".format(path),
                     "required sections must link to an in-scope capability",
                 )
-            if section_id not in read_sections["must-read"]:
-                reporter.error(
-                    "uncovered-required-section",
-                    path,
-                    "{} is not assigned to a Must Read source reference".format(
-                        section_id
-                    ),
-                )
-        elif classification == "related":
-            if section_id not in read_sections["related-read"]:
-                reporter.error(
-                    "uncovered-related-section",
-                    path,
-                    "{} is not assigned to a Related Read source reference".format(
-                        section_id
-                    ),
-                )
-        elif classification == "deferred":
-            if section_id not in read_sections["negative-and-deferred-read"]:
-                reporter.error(
-                    "uncovered-deferred-section",
-                    path,
-                    "{} is not assigned to a Negative and Deferred Read reference".format(
-                        section_id
-                    ),
-                )
         elif classification == "unassigned":
             if linked_capabilities:
                 reporter.error(
                     "unassigned-in-scope-section",
                     "{}.capabilities".format(path),
                     "an unassigned section cannot claim capability relevance",
-                )
-            if section_id in used_sections:
-                reporter.error(
-                    "referenced-unassigned-section",
-                    path,
-                    "a referenced section must be classified required, related, or deferred",
                 )
         if not rationale:
             reporter.error("coverage-rationale", "{}.rationale".format(path), "required")

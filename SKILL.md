@@ -22,6 +22,9 @@ expand only the winner, and compile human views and packets from canonical JSON.
 - Never invent dependency fields in `.openspec.yaml`.
 - Continue past explicit historical alias warnings.
 - Stop on source or main-spec drift.
+- Replay original file/directory/glob discovery; added or removed members are drift.
+- Count only fully validated references as coverage provenance; a section cannot cross read classes.
+- Require ordered stages and a structured fixture/permission boundary for decision-engine plans.
 - Generate artifacts only after resolving current source excerpts and live main specs.
 
 ## Read before work
@@ -45,6 +48,7 @@ Resolve:
 - Output/run directory outside `openspec/changes/`.
 - Installed OpenSpec version and selected schema.
 - Optional explicit aliases as `declared=resolved`.
+- Optional explicit non-portable opt-in when authority is outside the project root.
 - Live main-spec root, normally `openspec/specs`.
 
 Use the local OpenSpec CLI/schema as the contract. Do not assume online-only features.
@@ -63,6 +67,10 @@ python3 scripts/index_sources.py \
 
 Review authority, supersession, product/technical scope, conflicts, and missing historical paths.
 Record aliases; do not silently rewrite them. Stop only on unresolved authoritative conflicts.
+The index preserves each input as a deterministic file, recursive Markdown directory, or
+project-relative glob descriptor. Sources outside the project root fail by default; use
+`--allow-outside-root` only with an explicit portability tradeoff. Treat a synthetic
+`Document preamble` section like every other coverage item.
 
 ### 2. Assign evidence before decomposition
 
@@ -76,6 +84,10 @@ Read indexed sections and classify every section explicitly as:
 Link required sections to in-scope capabilities. This is a human assignment gate, not keyword
 classification. Preserve full content-addressed references: doc ID, section ID, digest, heading
 identity, read class, use, and rationale.
+
+Assign each referenced section to exactly one evidence class: required ↔ Must Read, related ↔
+Related Read, deferred ↔ Negative and Deferred Read. Unassigned sections have no validated
+references. Side metadata cannot imitate source references; unknown fields fail closed.
 
 For the decision-engine source set, make the phase boundary explicit:
 
@@ -145,12 +157,21 @@ partition exactly. Embed complete `selection_evidence`:
 - Winner digest and `expansion_verified`.
 - Borrow record, including an empty list when nothing was borrowed.
 
+The selected candidate and winner must both identify one evaluated, preserved outline. Recompute
+the lowercase SHA-256 and full roadmap projection unconditionally; a new ID cannot bypass either.
+
+Declare `planning_profile` and a unique `stage_order`. Every change, milestone, and guardrail stage
+must be known; a deferred stage must be strictly later. For `decision-engine`, encode the P0/P1
+fixture and permission boundary in structured fields defined by the schema reference.
+
 For each capability impact:
 
 - Separate `capability_effect` from `requirement_ops`.
 - Record `expected_base` state/path/digest.
 - Use snapshot mode or `recompute-at-propose` with existence, SHA-256, and requirement-heading
   checks.
+- Map each ADDED/MODIFIED and RENAMED `to` target to exactly one same-name seed. RENAMED records a
+  migration constraint. REMOVED has no seed; retire impacts contain only REMOVED and no seeds.
 
 For each dependency:
 
@@ -207,6 +228,10 @@ Generated outputs include:
 - `selection/winner.json`
 - `render-manifest.json`
 
+The manifest owns generated payload paths by digest (without self-hashing). A later render deletes
+an obsolete generated file only when the previous manifest recorded it and it remains unchanged;
+edited and user-created files are preserved.
+
 ### 8. Resolve immediately before propose
 
 ```bash
@@ -218,10 +243,13 @@ python3 scripts/resolve_packet.py \
   --format markdown
 ```
 
-Stop on any non-zero exit. Re-index/replan rather than searching for similar prose.
+Stop on any non-zero exit. The resolver replays original discovery and rejects added/deleted
+Markdown members before resolving excerpts. Re-index/replan rather than searching for similar
+prose.
 
-Read resolved material in proposal → specs → design → tasks order, including all four read classes
-and each seed's direct evidence. Use the exact change/capability/requirement-operation mapping.
+Read resolved material in proposal → specs → design → tasks order, including all three read classes,
+resolution notes, and each seed's direct evidence. Use the exact
+change/capability/requirement-operation mapping.
 Then invoke `openspec-propose`.
 
 After generation:
@@ -241,7 +269,9 @@ Do not finish until:
 - Winner expansion matches the selected outline projection.
 - Full strict validation has no errors or warnings.
 - Every indexed section has one explicit coverage assignment.
+- Every assignment exactly matches the validated provenance registry.
 - Every seed has direct evidence.
+- Every non-removal operation and seed has a one-to-one name match.
 - Main-spec/source resolvers pass against current files.
 - Representative root, dependent, broad/high-risk changes are forward-tested when applicable.
 

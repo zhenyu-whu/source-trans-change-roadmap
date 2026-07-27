@@ -2,6 +2,7 @@
 """Standard-library tests for the source-roadmap packet pipeline."""
 
 import copy
+import hashlib
 import json
 import sys
 import tempfile
@@ -12,9 +13,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from index_sources import build_source_index
+from index_sources import (
+    build_source_index,
+    build_source_index_from_inputs,
+)
 from render_outputs import render
-from resolve_packet import _source_markdown, resolve
+from resolve_packet import _fresh_index, _source_markdown, resolve
 from validate_roadmap import (
     _canonical_digest,
     roadmap_outline_projection,
@@ -94,6 +98,8 @@ Historical reference: `docs/old-source.md`.
             "roadmap_id": "example-roadmap",
             "title": "Example roadmap",
             "lens": "vertical-slice",
+            "planning_profile": "generic",
+            "stage_order": ["p0", "p1"],
             "openspec": {"version": "1.6.0", "schema": "spec-driven"},
             "main_specs_baseline": {
                 "mode": "recompute-at-propose",
@@ -188,7 +194,7 @@ Historical reference: `docs/old-source.md`.
                         "design": {
                             "decisions": ["Use generated contracts and fixtures."],
                             "source_contract": contract(
-                                "design", "Technical constraints"
+                                "design", "Current behavior"
                             ),
                         },
                         "tasks": {
@@ -210,7 +216,7 @@ Historical reference: `docs/old-source.md`.
                     "outcome": "Support the behavior without becoming a no-delta change.",
                     "supports_changes": ["add-example-behavior"],
                     "source_refs": [
-                        ref("Technical constraints", "enabler")
+                        ref("Current behavior", "enabler")
                     ],
                 }
             ],
@@ -610,6 +616,263 @@ Historical reference: `docs/old-source.md`.
         codes = {issue["code"] for issue in report["issues"]}
         self.assertIn("unsupported-openspec-metadata", codes)
         self.assertIn("unknown-change-dependency", codes)
+
+    def test_unknown_selection_winner_exploit_fails_closed(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        evaluation = invalid["selection_evidence"]["evaluation"]
+        evaluation["selected_candidate"] = "Z"
+        winner = invalid["selection_evidence"]["winner"]
+        winner["anonymous_id"] = "Z"
+        winner["outline_sha256"] = "not-a-digest"
+        report = validate_roadmap(invalid, self.index, strict=True)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertFalse(report["valid"])
+        self.assertTrue(
+            {
+                "unknown-selected-candidate",
+                "selected-outline-missing",
+                "unknown-winner-candidate",
+                "unknown-winner-outline",
+                "winner-outline-digest-format",
+            }.issubset(codes),
+            report,
+        )
+        roadmap_path = self.root / "invalid-roadmap.json"
+        index_path = self.root / "source-index.json"
+        roadmap_path.write_text(json.dumps(invalid), encoding="utf-8")
+        index_path.write_text(json.dumps(self.index), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            render(roadmap_path, index_path, self.root / "invalid-out")
+
+    def test_directory_discovery_detects_added_and_removed_members(self) -> None:
+        directory_index = build_source_index_from_inputs(
+            self.root,
+            ["docs"],
+            [("docs/old-source.md", "docs/source.md")],
+        )
+        self.assertEqual(
+            directory_index["source_inputs"][0]["kind"], "directory"
+        )
+        _, failures = _fresh_index(self.root, directory_index)
+        self.assertEqual(failures, [])
+
+        added = self.root / "docs/new.md"
+        added.write_text("# New source\n\nNew authority.\n", encoding="utf-8")
+        _, failures = _fresh_index(self.root, directory_index)
+        self.assertIn(
+            "source-membership-added",
+            {failure["code"] for failure in failures},
+        )
+
+        added.unlink()
+        self.source.unlink()
+        _, failures = _fresh_index(self.root, directory_index)
+        self.assertIn(
+            "source-membership-removed",
+            {failure["code"] for failure in failures},
+        )
+
+    def test_source_discovery_descriptors_are_digest_bound(self) -> None:
+        tampered_index = copy.deepcopy(self.index)
+        tampered_index["source_inputs"] = [
+            {
+                "kind": "directory",
+                "path": "docs",
+                "pattern": "**/*.md",
+                "portable": True,
+            }
+        ]
+        report = validate_roadmap(
+            self.roadmap, tampered_index, strict=False
+        )
+        self.assertIn(
+            "source-index-digest",
+            {issue["code"] for issue in report["issues"]},
+        )
+
+    def test_coverage_spoof_metadata_cannot_create_provenance(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        assignment = next(
+            item
+            for item in invalid["coverage"]["assignments"]
+            if item["classification"] == "unassigned"
+        )
+        assignment["classification"] = "related"
+        invalid["coverage_spoof"] = {
+            "section_id": assignment["section_id"],
+            "read_class": "related-read",
+        }
+        report = validate_roadmap(invalid, self.index, strict=False)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertIn("unknown-field", codes)
+        self.assertIn("coverage-read-class-conflict", codes)
+
+    def test_deferred_section_cannot_also_seed_must_read_behavior(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        negative_ref = self.ref(
+            "Current behavior",
+            "deferred",
+            "negative-and-deferred-read",
+        )
+        invalid["deferred"] = [
+            {
+                "id": "later-current-behavior",
+                "title": "Later current behavior",
+                "reason": "Adversarial classification conflict.",
+                "source_refs": [negative_ref],
+            }
+        ]
+        assignment = next(
+            item
+            for item in invalid["coverage"]["assignments"]
+            if item["section_id"] == negative_ref["section_id"]
+        )
+        assignment["classification"] = "deferred"
+        assignment["capabilities"] = []
+        report = validate_roadmap(invalid, self.index, strict=False)
+        self.assertIn(
+            "coverage-read-class-conflict",
+            {issue["code"] for issue in report["issues"]},
+        )
+
+    def test_requirement_operations_and_seeds_are_bidirectional(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        invalid["changes"][0]["capability_impacts"][0][
+            "requirement_ops"
+        ][0]["requirement"] = "Different operation target"
+        report = validate_roadmap(invalid, self.index, strict=False)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertIn("requirement-op-seed-missing", codes)
+        self.assertIn("seed-without-requirement-op", codes)
+
+    def test_rename_requires_migration_and_target_seed(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        invalid["changes"][0]["capability_impacts"][0]["requirement_ops"] = [
+            {
+                "op": "RENAMED",
+                "from": "Old requirement name",
+                "to": "New requirement name",
+            }
+        ]
+        report = validate_roadmap(invalid, self.index, strict=False)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertIn("required-text", codes)
+        self.assertIn("requirement-op-seed-missing", codes)
+        self.assertIn("seed-without-requirement-op", codes)
+
+    def test_retire_allows_only_removed_ops_and_no_seeds(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        capability = invalid["capabilities"][0]
+        capability["lifecycle"] = "existing"
+        capability["introduced_by"] = None
+        impact = invalid["changes"][0]["capability_impacts"][0]
+        impact["capability_effect"] = "retire"
+        impact["requirement_ops"] = [
+            {"op": "REMOVED", "requirement": "Expose the example"}
+        ]
+        impact["expected_base"]["state"] = "present"
+        report = validate_roadmap(invalid, self.index, strict=False)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertIn("retire-requirement-seeds", codes)
+        self.assertIn("seed-without-requirement-op", codes)
+
+    def test_nonempty_document_preamble_becomes_coverage_section(self) -> None:
+        preamble_source = self.root / "docs/preamble.md"
+        preamble_source.write_text(
+            "---\ntitle: Source authority\n---\n# First heading\n\nBody.\n",
+            encoding="utf-8",
+        )
+        index = build_source_index(self.root, [preamble_source])
+        sections = index["documents"][0]["sections"]
+        self.assertTrue(sections[0]["synthetic"])
+        self.assertEqual(sections[0]["title"], "Document preamble")
+        self.assertEqual((sections[0]["line_start"], sections[0]["line_end"]), (1, 3))
+        self.assertEqual(index["documents"][0]["section_count"], 2)
+
+    def test_decision_engine_phase_boundary_is_structured_and_ordered(self) -> None:
+        invalid = copy.deepcopy(self.roadmap)
+        invalid["planning_profile"] = "decision-engine"
+        boundary_ref = self.ref(
+            "Product baseline",
+            "deferred",
+            "negative-and-deferred-read",
+        )
+        invalid["phase_guardrails"] = [
+            {
+                "id": "p0-list-fixture-boundary",
+                "current_stage": "p0",
+                "deferred_stage": "p0",
+                "allowed": ["Read-only fixture consumption."],
+                "deferred": ["Interactive list mutation."],
+                "high_risk_permissions": ["Credential changes."],
+                "fixture_policy": {
+                    "resource": "list",
+                    "mode": "interactive",
+                    "interactive_maintenance": True,
+                },
+                "permission_boundary": {
+                    "stage": "p0",
+                    "protected_operations": ["list-mutation"],
+                },
+                "source_refs": [boundary_ref],
+            }
+        ]
+        assignment = next(
+            item
+            for item in invalid["coverage"]["assignments"]
+            if item["section_id"] == boundary_ref["section_id"]
+        )
+        assignment["classification"] = "deferred"
+        report = validate_roadmap(invalid, self.index, strict=False)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertTrue(
+            {
+                "invalid-stage-boundary",
+                "decision-engine-stage-boundary",
+                "decision-engine-fixture-policy",
+                "decision-engine-permission-boundary",
+            }.issubset(codes),
+            report,
+        )
+
+    def test_renderer_removes_only_owned_unchanged_stale_files(self) -> None:
+        roadmap_path = self.root / "roadmap.json"
+        index_path = self.root / "source-index.json"
+        output = self.root / "rendered"
+        roadmap_path.write_text(json.dumps(self.roadmap), encoding="utf-8")
+        index_path.write_text(json.dumps(self.index), encoding="utf-8")
+        render(roadmap_path, index_path, output)
+
+        obsolete = output / "packets/99-obsolete.md"
+        obsolete.write_text("obsolete generated packet\n", encoding="utf-8")
+        user_file = output / "packets/user-note.md"
+        user_file.write_text("preserve me\n", encoding="utf-8")
+        manifest_path = output / "render-manifest.json"
+        previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+        previous["generated_files"].append(
+            {
+                "path": "packets/99-obsolete.md",
+                "sha256": hashlib.sha256(obsolete.read_bytes()).hexdigest(),
+            }
+        )
+        manifest_path.write_text(json.dumps(previous), encoding="utf-8")
+
+        manifest = render(roadmap_path, index_path, output)
+        self.assertFalse(obsolete.exists())
+        self.assertTrue(user_file.exists())
+        self.assertNotIn(
+            "packets/99-obsolete.md",
+            {record["path"] for record in manifest["generated_files"]},
+        )
+
+    def test_sources_outside_root_are_rejected_by_default(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="source-roadmap-external-", dir="/tmp"
+        ) as external_dir:
+            external = Path(external_dir) / "external.md"
+            external.write_text("# External\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_source_index(self.root, [external])
 
     def test_resolved_markdown_uses_a_safe_outer_fence(self) -> None:
         lines = _source_markdown(
