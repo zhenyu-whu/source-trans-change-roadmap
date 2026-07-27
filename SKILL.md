@@ -216,6 +216,8 @@ partition exactly. Embed complete `selection_evidence`:
 - Blind evaluation.
 - Exact original UTF-8 bytes for every preserved legacy v1 outline.
 - Closed, content-addressed dependency deltas for any QA-approved legacy DAG correction.
+- Closed, content-addressed source-evidence deltas for every QA-approved section or coverage-link
+  addition; never rewrite the preserved winner or reclassify its coverage.
 - Historical forward tests and their independent selection lock.
 - Winner digest and `expansion_verified`.
 - Borrow record, including an empty list when nothing was borrowed.
@@ -300,6 +302,13 @@ For proposal, each capability specs brief, design, and tasks, provide:
 
 Every requirement seed must additionally cite direct Must Read sections. A capability bucket is
 not sufficient. Keep behavioral evidence in specs and technical constraints in design/tasks.
+If independent QA adds evidence to a preserved legacy winner, record every added change/section
+and coverage capability link in `source_evidence_corrections`. Bind the current indexed content
+digest, exact artifact uses, exact affected seeds, rationale, disposition, and correction digest.
+For a corrected seed, use a `source-correction` requirement refinement that cites the same section
+as direct Must Read evidence. An added coverage link also requires the capability's own matching
+source reference. The validator rejects deletions, reclassification, incomplete bindings, and
+unrecorded additions.
 
 Validate the full winner:
 
@@ -336,6 +345,9 @@ live main-spec preconditions. Its machine output is
 materialization inputs and the fixed four-command replay, never ordinary `artifacts`,
 `operation_handoffs`, or refinement contracts. Ordinary propose resolution requires
 `kind: resolved-change-packet`, `propose_eligible: true`.
+Bootstrap still surfaces every direct `implemented` dependency as an `UNVERIFIED` apply-time
+precondition at the top level and in acceptance evidence. It sets `apply_eligible: false` while
+such a blocker remains; the fixed replay cannot certify implementation outcomes.
 
 ### 7. Render the winner
 
@@ -434,6 +446,8 @@ Do not finish until:
 - At least three anonymous outlines and their strict reports are preserved.
 - A non-vetoed winner and complete evaluation/borrow evidence are saved.
 - Winner expansion matches the selected outline projection.
+- Every preserved-winner source evidence addition and coverage-link addition closes exactly
+  through the QA-approved correction ledger; no original evidence, link, or coverage class moves.
 - Native summaries close exact operation cardinality; preserved legacy v1 slots close their
   declared operation-type set, permit atomic fan-out, and retain unique parsed identities.
 - Skill commit/tree provenance matches the executing checkout.

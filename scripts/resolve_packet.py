@@ -3197,6 +3197,31 @@ def _ordinary_dependency_scope(
     return "propose-time"
 
 
+def _apply_time_preconditions(
+    change: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Surface implementation outcomes without attempting to self-certify them."""
+    return [
+        {
+            "change": dependency.get("change"),
+            "type": dependency.get("type"),
+            "gate": dependency.get("gate"),
+            "scope": "apply-time",
+            "status": "UNVERIFIED",
+            "rationale": dependency.get("rationale"),
+            "message": (
+                "implementation outcomes require external execution "
+                "evidence at apply time and are not self-certified by "
+                "this propose resolver"
+            ),
+        }
+        for dependency in change.get("depends_on", [])
+        if isinstance(dependency, dict)
+        and dependency.get("type") != "phase-gate"
+        and _ordinary_dependency_scope(dependency) == "apply-time"
+    ]
+
+
 def _resolve_authoritative_ordinary_dependencies(
     root: Path,
     roadmap: Dict[str, Any],
@@ -3236,23 +3261,7 @@ def _resolve_authoritative_ordinary_dependencies(
         for dependency in direct_dependencies
         if _ordinary_dependency_scope(dependency) == "propose-time"
     ]
-    apply_preconditions = [
-        {
-            "change": dependency.get("change"),
-            "type": dependency.get("type"),
-            "gate": dependency.get("gate"),
-            "scope": "apply-time",
-            "status": "UNVERIFIED",
-            "rationale": dependency.get("rationale"),
-            "message": (
-                "implementation outcomes require external execution "
-                "evidence at apply time and are not self-certified by "
-                "this propose resolver"
-            ),
-        }
-        for dependency in direct_dependencies
-        if _ordinary_dependency_scope(dependency) == "apply-time"
-    ]
+    apply_preconditions = _apply_time_preconditions(change)
 
     required_archives: Set[str] = set()
     required_artifact_states: Set[str] = set()
@@ -4860,7 +4869,7 @@ def resolve(
                 "authoritative_archives": [],
                 "verified_lineage_capabilities": [],
             },
-            [],
+            _apply_time_preconditions(change),
             set(),
             [],
             [],
@@ -5131,6 +5140,8 @@ def resolve(
             "kind": "forward-test-bootstrap-workspace",
             "mode": "forward-test-bootstrap",
             "propose_eligible": False,
+            "apply_eligible": not apply_preconditions,
+            "apply_preconditions": apply_preconditions,
             "change": change_name,
             "intent": change["intent"],
             "source_set_digest": source_index["source_set_digest"],
@@ -5498,6 +5509,9 @@ def as_markdown(payload: Dict[str, Any]) -> str:
             "- Freshness: **PASS**",
             "- Mode: `forward-test-bootstrap`",
             "- Propose eligible: **false**",
+            "- Apply eligible: **{}**".format(
+                str(payload.get("apply_eligible", False)).lower()
+            ),
             "- Source set: `{}`".format(payload["source_set_digest"]),
             "",
             (
@@ -5520,9 +5534,24 @@ def as_markdown(payload: Dict[str, Any]) -> str:
                 or "None"
             ),
             "",
-            "## Capability operation inputs",
+            "## Apply-time preconditions",
             "",
         ]
+        if payload.get("apply_preconditions"):
+            for dependency in payload["apply_preconditions"]:
+                lines.append(
+                    "- `{change}` / `{type}` / `{gate}`: **{status}** — "
+                    "{message}".format(**dependency)
+                )
+        else:
+            lines.append("- None.")
+        lines.extend(
+            [
+            "",
+            "## Capability operation inputs",
+            "",
+            ]
+        )
         for impact in payload["capability_impacts"]:
             operations = []
             for operation in impact.get("requirement_ops", []):
@@ -5621,6 +5650,13 @@ def as_markdown(payload: Dict[str, Any]) -> str:
                 (
                     "Do not invoke propose from bootstrap mode; rerun ordinary "
                     "resolution after strict roadmap closure."
+                ),
+                (
+                    "The fixed replay does not prove any `implemented` "
+                    "dependency; externally verify every apply-time "
+                    "precondition before implementation."
+                    if payload.get("apply_preconditions")
+                    else "No deferred apply-time dependency is declared."
                 ),
                 "",
             ]

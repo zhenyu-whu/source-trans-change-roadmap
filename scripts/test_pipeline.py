@@ -10,7 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
 from unittest import mock
@@ -60,6 +60,7 @@ from validate_roadmap import (
     _forward_artifact_set_digest,
     _forward_archive_contract,
     _validate_forward_delta_contract,
+    _validate_legacy_source_evidence_corrections,
     _forward_test_digest,
     compute_skill_tree_sha256,
     current_skill_nested_commit,
@@ -1138,6 +1139,7 @@ Historical reference: `docs/old-source.md`.
                 "outline_sha256": winner_digest,
                 "allowed_extensions": [],
                 "dependency_corrections": [],
+                "source_evidence_corrections": [],
                 "migration_verified": True,
             },
             "forward_tests": forward_tests,
@@ -2285,11 +2287,13 @@ print(json.dumps({
             "allowed_extensions": [
                 "forward-test-evidence",
                 "qa-approved-dependency-corrections",
+                "qa-approved-source-evidence-corrections",
                 "requirement-refinements",
                 "skill-provenance",
                 "stage-gates",
             ],
             "dependency_corrections": corrections,
+            "source_evidence_corrections": [],
             "migration_verified": True,
         }
         selection["preserved_legacy_outlines"] = preservation
@@ -6714,6 +6718,80 @@ print(json.dumps({
         self.assertNotIn("## 1. Proposal directives", bootstrap_markdown)
         self.assertNotIn("## 2. Specs", bootstrap_markdown)
 
+        implemented_bootstrap = copy.deepcopy(self.roadmap)
+        implemented_target = self._add_p1_change(
+            implemented_bootstrap
+        )
+        implemented_change = next(
+            item
+            for item in implemented_bootstrap["changes"]
+            if item["name"] == implemented_target
+        )
+        implemented_bootstrap["changes"][0][
+            "forward_test_roles"
+        ] = ["root", "high-risk"]
+        implemented_change["forward_test_roles"] = ["middle"]
+        implemented_change["stage"] = "p0"
+        implemented_change["depends_on"] = [
+            {
+                "change": "add-example-behavior",
+                "type": "delivery",
+                "gate": "implemented",
+                "rationale": (
+                    "The observation consumes the implemented behavior."
+                ),
+            }
+        ]
+        implemented_bootstrap["stage_gates"] = []
+        implemented_bootstrap["milestones"] = [
+            implemented_bootstrap["milestones"][0]
+        ]
+        implemented_bootstrap["milestones"][0]["changes"].append(
+            implemented_target
+        )
+        implemented_bootstrap["selection_evidence"] = {}
+        blocked = resolve(
+            self.root,
+            implemented_bootstrap,
+            self.index,
+            implemented_target,
+            bootstrap_forward_test=True,
+        )
+        self.assertTrue(blocked["ok"], blocked)
+        self.assertIs(blocked["propose_eligible"], False)
+        self.assertIs(blocked["apply_eligible"], False)
+        self.assertEqual(len(blocked["apply_preconditions"]), 1)
+        blocker = blocked["apply_preconditions"][0]
+        self.assertEqual(
+            (
+                blocker["change"],
+                blocker["type"],
+                blocker["gate"],
+                blocker["scope"],
+                blocker["status"],
+            ),
+            (
+                "add-example-behavior",
+                "delivery",
+                "implemented",
+                "apply-time",
+                "UNVERIFIED",
+            ),
+        )
+        self.assertEqual(
+            blocked["evidence_materialization"]["source_inputs"][
+                "acceptance_evidence"
+            ]["apply_preconditions"],
+            blocked["apply_preconditions"],
+        )
+        blocked_markdown = as_markdown(blocked)
+        self.assertIn("## Apply-time preconditions", blocked_markdown)
+        self.assertIn("**UNVERIFIED**", blocked_markdown)
+        self.assertIn(
+            "fixed replay does not prove any `implemented` dependency",
+            blocked_markdown,
+        )
+
         ordinary_valid = resolve(
             self.root,
             self.roadmap,
@@ -6878,6 +6956,556 @@ print(json.dumps({
             "legacy-dependency-correction-digest",
             {issue["code"] for issue in report["issues"]},
         )
+
+    def test_legacy_source_evidence_corrections_close_exact_additions(
+        self,
+    ) -> None:
+        full = copy.deepcopy(self.roadmap)
+        technical = next(
+            section
+            for document in self.index["documents"]
+            for section in document["sections"]
+            if section["title"] == "Technical constraints"
+        )
+        section_id = technical["section_id"]
+        winner = roadmap_outline_projection(full, "A")
+        winner["schema_version"] = "1.0"
+        winner.pop("stage_order", None)
+        winner.pop("stage_gates", None)
+        for change in winner["changes"]:
+            change.pop("forward_test_roles", None)
+            change["evidence_sections"] = [
+                value
+                for value in change["evidence_sections"]
+                if value != section_id
+            ]
+            for impact in change["capability_impacts"]:
+                impact["requirement_ops"] = [
+                    summary["op"]
+                    for summary in impact.pop(
+                        "requirement_summaries", []
+                    )
+                ]
+        for assignment in full["coverage"]["assignments"]:
+            if assignment["section_id"] == section_id:
+                assignment["capabilities"] = ["example-behavior"]
+        full["capabilities"][0]["source_refs"].append(
+            self.ref(
+                "Technical constraints",
+                "capability",
+                "related-read",
+            )
+        )
+
+        correction = {
+            "change": "add-example-behavior",
+            "capability": "example-behavior",
+            "section_id": section_id,
+            "content_sha256": technical["content_sha256"],
+            "read_class": "related-read",
+            "uses": ["proposal", "specs", "design", "tasks"],
+            "seed_names": [],
+            "coverage_link_added": True,
+            "rationale": (
+                "Independent QA identified omitted technical context."
+            ),
+            "disposition": (
+                "Accepted without rewriting the preserved outline."
+            ),
+        }
+        correction["delta_sha256"] = _canonical_digest(correction)
+        compatibility = {
+            "source_evidence_corrections": [correction]
+        }
+        full["selection_evidence"]["outlines"] = [winner]
+        full["selection_evidence"][
+            "outline_compatibility"
+        ] = compatibility
+
+        reporter = Reporter()
+        _validate_legacy_source_evidence_corrections(
+            compatibility["source_evidence_corrections"],
+            full,
+            winner,
+            self.index,
+            reporter,
+            (
+                "selection_evidence.outline_compatibility."
+                "source_evidence_corrections"
+            ),
+        )
+        self.assertEqual(reporter.issues, [])
+        self.assertEqual(
+            roadmap_outline_projection(full, "A"), winner
+        )
+
+        missing = Reporter()
+        _validate_legacy_source_evidence_corrections(
+            [],
+            full,
+            winner,
+            self.index,
+            missing,
+            "source_evidence_corrections",
+        )
+        self.assertIn(
+            "legacy-source-evidence-correction-closure",
+            {issue["code"] for issue in missing.issues},
+        )
+
+        tampered_record = copy.deepcopy(correction)
+        tampered_record["delta_sha256"] = "0" * 64
+        tampered = Reporter()
+        _validate_legacy_source_evidence_corrections(
+            [tampered_record],
+            full,
+            winner,
+            self.index,
+            tampered,
+            "source_evidence_corrections",
+        )
+        self.assertIn(
+            "legacy-source-evidence-correction-digest",
+            {issue["code"] for issue in tampered.issues},
+        )
+
+        seed_full = copy.deepcopy(self.roadmap)
+        current = next(
+            section
+            for document in self.index["documents"]
+            for section in document["sections"]
+            if section["title"] == "Current behavior"
+        )
+        seed_winner = roadmap_outline_projection(seed_full, "A")
+        seed_winner["schema_version"] = "1.0"
+        for change in seed_winner["changes"]:
+            change["evidence_sections"].remove(
+                current["section_id"]
+            )
+        seed_correction = {
+            "change": "add-example-behavior",
+            "capability": "example-behavior",
+            "section_id": current["section_id"],
+            "content_sha256": current["content_sha256"],
+            "read_class": "must-read",
+            "uses": ["specs", "design"],
+            "seed_names": ["Expose the example"],
+            "coverage_link_added": False,
+            "rationale": "QA identified omitted direct seed authority.",
+            "disposition": "Accepted as a source correction.",
+        }
+        seed_correction["delta_sha256"] = _canonical_digest(
+            seed_correction
+        )
+        unbound = Reporter()
+        _validate_legacy_source_evidence_corrections(
+            [seed_correction],
+            seed_full,
+            seed_winner,
+            self.index,
+            unbound,
+            "source_evidence_corrections",
+        )
+        self.assertIn(
+            "legacy-source-evidence-refinement-binding",
+            {issue["code"] for issue in unbound.issues},
+        )
+        refinement = seed_full["changes"][0][
+            "capability_impacts"
+        ][0]["requirement_refinements"][0]
+        refinement["kind"] = "source-correction"
+        refinement["source_refs"] = [
+            self.ref("Current behavior", "refinement")
+        ]
+        refinement["qa_disposition"] = (
+            "Independent QA accepted the direct authority correction."
+        )
+        bound = Reporter()
+        _validate_legacy_source_evidence_corrections(
+            [seed_correction],
+            seed_full,
+            seed_winner,
+            self.index,
+            bound,
+            "source_evidence_corrections",
+        )
+        self.assertEqual(bound.issues, [])
+
+        link_only = copy.deepcopy(self.roadmap)
+        link_winner = roadmap_outline_projection(link_only, "A")
+        link_winner["schema_version"] = "1.0"
+        link_winner.pop("stage_order", None)
+        link_winner.pop("stage_gates", None)
+        for change in link_winner["changes"]:
+            change.pop("forward_test_roles", None)
+            for impact in change["capability_impacts"]:
+                impact["requirement_ops"] = [
+                    summary["op"]
+                    for summary in impact.pop(
+                        "requirement_summaries", []
+                    )
+                ]
+        for assignment in link_only["coverage"]["assignments"]:
+            if assignment["section_id"] == section_id:
+                assignment["capabilities"] = ["example-behavior"]
+        link_only["capabilities"][0]["source_refs"].append(
+            self.ref(
+                "Technical constraints",
+                "capability",
+                "related-read",
+            )
+        )
+        link_correction = copy.deepcopy(correction)
+        link_correction["delta_sha256"] = _canonical_digest(
+            {
+                key: value
+                for key, value in link_correction.items()
+                if key != "delta_sha256"
+            }
+        )
+        link_reporter = Reporter()
+        _validate_legacy_source_evidence_corrections(
+            [link_correction],
+            link_only,
+            link_winner,
+            self.index,
+            link_reporter,
+            "source_evidence_corrections",
+        )
+        self.assertEqual(link_reporter.issues, [])
+        link_only["selection_evidence"]["outlines"] = [
+            link_winner
+        ]
+        link_only["selection_evidence"][
+            "outline_compatibility"
+        ] = {
+            "source_evidence_corrections": [link_correction]
+        }
+        self.assertEqual(
+            roadmap_outline_projection(link_only, "A"),
+            link_winner,
+        )
+
+        forged_full = copy.deepcopy(full)
+        forged_full["changes"][0]["capability_impacts"].append(
+            {
+                "capability": "extra-impacted-capability",
+                "requirement_ops": [],
+                "requirement_refinements": [],
+            }
+        )
+        forged_record = copy.deepcopy(correction)
+        forged_record["capability"] = "extra-impacted-capability"
+        forged_record["seed_names"] = []
+        forged_record["coverage_link_added"] = False
+        forged_record["delta_sha256"] = _canonical_digest(
+            {
+                key: value
+                for key, value in forged_record.items()
+                if key != "delta_sha256"
+            }
+        )
+        forged_owner = Reporter()
+        _validate_legacy_source_evidence_corrections(
+            [correction, forged_record],
+            forged_full,
+            winner,
+            self.index,
+            forged_owner,
+            "source_evidence_corrections",
+        )
+        self.assertIn(
+            "legacy-source-evidence-spec-capability-closure",
+            {issue["code"] for issue in forged_owner.issues},
+        )
+
+        native = copy.deepcopy(self.roadmap)
+        native["selection_evidence"]["outline_compatibility"][
+            "source_evidence_corrections"
+        ] = [seed_correction]
+        native_report = validate_roadmap(
+            native, self.index, strict=True
+        )
+        self.assertIn(
+            "native-outline-source-evidence-corrections",
+            {issue["code"] for issue in native_report["issues"]},
+        )
+        native_legacy_shape = copy.deepcopy(self.roadmap)
+        native_legacy_shape["selection_evidence"][
+            "outline_compatibility"
+        ].pop("source_evidence_corrections")
+        self.assertTrue(
+            validate_roadmap(
+                native_legacy_shape, self.index, strict=True
+            )["valid"]
+        )
+
+        for invalid_corrections in (None, {}, "invalid", 1):
+            invalid_ledger = copy.deepcopy(self.roadmap)
+            self._convert_selection_to_legacy(invalid_ledger)
+            invalid_ledger["selection_evidence"][
+                "outline_compatibility"
+            ]["source_evidence_corrections"] = invalid_corrections
+            invalid_report = validate_roadmap(
+                invalid_ledger, self.index, strict=True
+            )
+            self.assertFalse(invalid_report["valid"])
+            self.assertIn(
+                "type",
+                {issue["code"] for issue in invalid_report["issues"]},
+            )
+
+        for invalid_sections in (None, {}, 1):
+            invalid_evidence = copy.deepcopy(self.roadmap)
+            self._convert_selection_to_legacy(invalid_evidence)
+            invalid_outline = invalid_evidence[
+                "selection_evidence"
+            ]["outlines"][0]
+            invalid_outline["changes"][0][
+                "evidence_sections"
+            ] = invalid_sections
+            outline_report = validate_outline(
+                invalid_outline, self.index, strict=True
+            )
+            self.assertFalse(outline_report["valid"])
+            self.assertIn(
+                "type",
+                {
+                    issue["code"]
+                    for issue in outline_report["issues"]
+                },
+            )
+            invalid_evidence_report = validate_roadmap(
+                invalid_evidence, self.index, strict=True
+            )
+            self.assertFalse(invalid_evidence_report["valid"])
+            self.assertIn(
+                "invalid-outline",
+                {
+                    issue["code"]
+                    for issue in invalid_evidence_report["issues"]
+                },
+            )
+
+        malformed = copy.deepcopy(self.roadmap)
+        self._convert_selection_to_legacy(malformed)
+        malformed["selection_evidence"]["outlines"][0][
+            "coverage_summary"
+        ]["capability_links"] = []
+        malformed_report = validate_roadmap(
+            malformed, self.index, strict=True
+        )
+        self.assertFalse(malformed_report["valid"])
+        self.assertTrue(malformed_report["issues"])
+
+    def test_legacy_source_evidence_correction_integrates_strictly(
+        self,
+    ) -> None:
+        full = copy.deepcopy(self.roadmap)
+        self._convert_selection_to_legacy(full)
+        technical = next(
+            section
+            for document in self.index["documents"]
+            for section in document["sections"]
+            if section["title"] == "Technical constraints"
+        )
+        section_id = technical["section_id"]
+        capability_id = "example-behavior"
+        change_name = "add-example-behavior"
+
+        assignment = next(
+            item
+            for item in full["coverage"]["assignments"]
+            if item["section_id"] == section_id
+        )
+        assignment["capabilities"].append(capability_id)
+        capability = next(
+            item
+            for item in full["capabilities"]
+            if item["id"] == capability_id
+        )
+        capability["source_refs"].append(
+            self.ref(
+                "Technical constraints",
+                "capability",
+                "related-read",
+            )
+        )
+
+        selection = full["selection_evidence"]
+        winner = next(
+            outline
+            for outline in selection["outlines"]
+            if outline["anonymous_id"] == "A"
+        )
+        winner_change = next(
+            change
+            for change in winner["changes"]
+            if change["name"] == change_name
+        )
+        winner_change["evidence_sections"].remove(section_id)
+        old_links = winner["coverage_summary"][
+            "capability_links"
+        ].get(section_id, [])
+        winner["coverage_summary"]["capability_links"][
+            section_id
+        ] = [
+            item for item in old_links if item != capability_id
+        ]
+        if not winner["coverage_summary"][
+            "capability_links"
+        ][section_id]:
+            winner["coverage_summary"]["capability_links"].pop(
+                section_id
+            )
+
+        winner_digest = _canonical_digest(winner)
+        winner_bytes = (
+            json.dumps(winner, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        selection["winner"]["outline_sha256"] = winner_digest
+        selection["outline_compatibility"][
+            "outline_sha256"
+        ] = winner_digest
+        winner_validation = next(
+            item
+            for item in selection["validations"]
+            if item["anonymous_id"] == "A"
+        )
+        winner_validation["outline_sha256"] = winner_digest
+        winner_validation["report"] = validate_outline(
+            winner, self.index, strict=True
+        )
+        preserved = next(
+            item
+            for item in selection["preserved_legacy_outlines"]
+            if item["anonymous_id"] == "A"
+        )
+        preserved.update(
+            {
+                "outline_sha256": winner_digest,
+                "bytes_base64": base64.b64encode(
+                    winner_bytes
+                ).decode("ascii"),
+                "bytes_sha256": hashlib.sha256(
+                    winner_bytes
+                ).hexdigest(),
+            }
+        )
+
+        full_change = next(
+            change
+            for change in full["changes"]
+            if change["name"] == change_name
+        )
+        winner_impacts = {
+            impact["capability"]: impact
+            for impact in winner_change["capability_impacts"]
+        }
+        for impact in full_change["capability_impacts"]:
+            winner_impact = winner_impacts[impact["capability"]]
+            for operation_index, refinement in enumerate(
+                impact["requirement_refinements"]
+            ):
+                refinement["outline_sha256"] = winner_digest
+                refinement["summary_sha256"] = (
+                    legacy_outline_slot_digest(
+                        winner_digest,
+                        change_name,
+                        impact["capability"],
+                        operation_index,
+                        winner_impact["requirement_ops"][
+                            operation_index
+                        ],
+                    )
+                )
+
+        correction = {
+            "change": change_name,
+            "capability": capability_id,
+            "section_id": section_id,
+            "content_sha256": technical["content_sha256"],
+            "read_class": "related-read",
+            "uses": ["proposal", "specs", "design", "tasks"],
+            "seed_names": [],
+            "coverage_link_added": True,
+            "rationale": (
+                "Independent QA identified omitted technical context."
+            ),
+            "disposition": (
+                "Accepted without rewriting preserved legacy bytes."
+            ),
+        }
+        correction["delta_sha256"] = _canonical_digest(correction)
+        selection["outline_compatibility"][
+            "source_evidence_corrections"
+        ] = [correction]
+
+        for entry in selection["forward_tests"]:
+            if entry["anonymous_id"] != "A":
+                continue
+            entry["outline_sha256"] = winner_digest
+            if entry["phase"] == "historical-comparison":
+                entry["source_fidelity"]["checked_sections"] = [
+                    item
+                    for item in entry["source_fidelity"][
+                        "checked_sections"
+                    ]
+                    if item["section_id"] != section_id
+                ]
+                entry["source_fidelity"][
+                    "checked_sections_sha256"
+                ] = _checked_sections_digest(
+                    entry["source_fidelity"][
+                        "checked_sections"
+                    ]
+                )
+            else:
+                entry["expansion_binding"] = (
+                    revised_expansion_binding(full, full_change)
+                )
+            entry["evidence_sha256"] = _forward_test_digest(entry)
+        self._rehash_forward_evaluation(full)
+
+        self.assertEqual(
+            roadmap_outline_projection(full, "A"), winner
+        )
+        report = validate_roadmap(full, self.index, strict=True)
+        self.assertTrue(report["valid"], report)
+
+        invalid_paths = (
+            (
+                ("changes", 0, "capability_impacts", 0),
+                "requirement_ops",
+            ),
+            (
+                ("changes", 0, "capability_impacts", 0),
+                "requirement_refinements",
+            ),
+            (
+                (
+                    "changes",
+                    0,
+                    "capability_impacts",
+                    0,
+                    "requirement_refinements",
+                    0,
+                ),
+                "source_refs",
+            ),
+            (("capabilities", 0), "source_refs"),
+        )
+        for parents, key in invalid_paths:
+            malformed = copy.deepcopy(full)
+            target: Any = malformed
+            for parent in parents:
+                target = target[parent]
+            target[key] = None
+            malformed_report = validate_roadmap(
+                malformed, self.index, strict=True
+            )
+            self.assertFalse(malformed_report["valid"])
+            self.assertTrue(malformed_report["issues"])
 
     def test_refinement_cross_domain_missing_seed_and_split_fail(self) -> None:
         multi = copy.deepcopy(self.roadmap)
@@ -7656,7 +8284,10 @@ print(json.dumps({
                 / "openspec"
                 / "changes"
                 / "archive"
-                / "{}-{}".format(date.today().isoformat(), entry["change"])
+                / "{}-{}".format(
+                    datetime.now(timezone.utc).date().isoformat(),
+                    entry["change"],
+                )
             )
             collision.mkdir(parents=True)
             with self.assertRaises(OpenSpecExecutionError) as raised:

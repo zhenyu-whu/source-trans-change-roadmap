@@ -70,6 +70,7 @@ FORWARD_TEST_SINGLETON_ARTIFACT_KINDS = {
 LEGACY_OUTLINE_EXTENSIONS = {
     "forward-test-evidence",
     "qa-approved-dependency-corrections",
+    "qa-approved-source-evidence-corrections",
     "requirement-refinements",
     "skill-provenance",
     "stage-gates",
@@ -161,6 +162,11 @@ def _as_list(value: Any, reporter: Reporter, path: str) -> List[Any]:
         reporter.error("type", path, "must be an array")
         return []
     return value
+
+
+def _list_or_empty(value: Any) -> List[Any]:
+    """Narrow untrusted JSON arrays without masking the reporting validator."""
+    return value if isinstance(value, list) else []
 
 
 def _require_text(
@@ -2264,6 +2270,24 @@ def _section_ids(value: Any, result: Set[str]) -> None:
             _section_ids(nested, result)
 
 
+def _legacy_source_evidence_corrections(
+    roadmap: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    compatibility = roadmap.get("selection_evidence", {}).get(
+        "outline_compatibility", {}
+    )
+    corrections = (
+        compatibility.get("source_evidence_corrections", [])
+        if isinstance(compatibility, dict)
+        else []
+    )
+    return [
+        correction
+        for correction in _list_or_empty(corrections)
+        if isinstance(correction, dict)
+    ]
+
+
 def roadmap_outline_projection(
     roadmap: Dict[str, Any], anonymous_id: str
 ) -> Dict[str, Any]:
@@ -2284,15 +2308,30 @@ def roadmap_outline_projection(
     )
     legacy_impact_slots: Dict[Tuple[str, str], List[str]] = {}
     legacy_change_dependencies: Dict[str, List[Dict[str, Any]]] = {}
+    preserved_evidence_by_change: Dict[str, Set[str]] = {}
+    corrected_sections_by_change: Dict[str, Set[str]] = {}
+    corrected_capability_links: Dict[str, Set[str]] = {}
     if legacy_projection:
-        for preserved_change in preserved_outline.get("changes", []):
+        preserved_changes = _list_or_empty(
+            preserved_outline.get("changes", [])
+        )
+        for preserved_change in preserved_changes:
             if not isinstance(preserved_change, dict):
                 continue
+            preserved_name = str(preserved_change.get("name"))
+            preserved_evidence = _list_or_empty(
+                preserved_change.get("evidence_sections", [])
+            )
+            preserved_evidence_by_change[preserved_name] = {
+                section_id
+                for section_id in preserved_evidence
+                if isinstance(section_id, str)
+            }
             legacy_change_dependencies[
-                str(preserved_change.get("name"))
+                preserved_name
             ] = preserved_change.get("depends_on", [])
-            for preserved_impact in preserved_change.get(
-                "capability_impacts", []
+            for preserved_impact in _list_or_empty(
+                preserved_change.get("capability_impacts", [])
             ):
                 if isinstance(preserved_impact, dict):
                     legacy_impact_slots[
@@ -2301,11 +2340,40 @@ def roadmap_outline_projection(
                             preserved_impact.get("capability"),
                         )
                     ] = preserved_impact.get("requirement_ops", [])
+        for correction in _legacy_source_evidence_corrections(roadmap):
+            change_name = correction.get("change")
+            section_id = correction.get("section_id")
+            capability_id = correction.get("capability")
+            if (
+                isinstance(change_name, str)
+                and isinstance(section_id, str)
+                and section_id
+                not in preserved_evidence_by_change.get(
+                    change_name, set()
+                )
+            ):
+                corrected_sections_by_change.setdefault(
+                    change_name, set()
+                ).add(section_id)
+            if (
+                correction.get("coverage_link_added") is True
+                and isinstance(section_id, str)
+                and isinstance(capability_id, str)
+            ):
+                corrected_capability_links.setdefault(
+                    section_id, set()
+                ).add(capability_id)
     coverage_by_class: Dict[str, List[str]] = {
         category: [] for category in COVERAGE_CLASSES
     }
     capability_links: Dict[str, List[str]] = {}
-    for assignment in roadmap.get("coverage", {}).get("assignments", []):
+    roadmap_coverage = roadmap.get("coverage", {})
+    if not isinstance(roadmap_coverage, dict):
+        roadmap_coverage = {}
+    assignments = _list_or_empty(
+        roadmap_coverage.get("assignments", [])
+    )
+    for assignment in assignments:
         if not isinstance(assignment, dict):
             continue
         section_id = assignment.get("section_id")
@@ -2315,18 +2383,43 @@ def roadmap_outline_projection(
             and classification in coverage_by_class
         ):
             coverage_by_class[classification].append(section_id)
-            capability_ids = assignment.get("capabilities", [])
+            capability_ids = _list_or_empty(
+                assignment.get("capabilities", [])
+            )
             if capability_ids:
-                capability_links[section_id] = sorted(capability_ids)
+                projected_capabilities = {
+                    capability
+                    for capability in capability_ids
+                    if isinstance(capability, str)
+                }
+                if legacy_projection:
+                    projected_capabilities -= (
+                        corrected_capability_links.get(section_id, set())
+                    )
+                if projected_capabilities:
+                    capability_links[section_id] = sorted(
+                        projected_capabilities
+                    )
 
     changes: List[Dict[str, Any]] = []
     for change in sorted(
-        roadmap.get("changes", []), key=lambda item: item.get("order", 0)
+        (
+            item
+            for item in _list_or_empty(roadmap.get("changes", []))
+            if isinstance(item, dict)
+        ),
+        key=lambda item: item.get("order", 0),
     ):
         evidence_sections: Set[str] = set()
         _section_ids(change.get("artifact_brief", {}), evidence_sections)
+        if legacy_projection:
+            evidence_sections -= corrected_sections_by_change.get(
+                str(change.get("name")), set()
+            )
         projected_impacts: List[Dict[str, Any]] = []
-        for impact in change.get("capability_impacts", []):
+        for impact in _list_or_empty(
+            change.get("capability_impacts", [])
+        ):
             if not isinstance(impact, dict):
                 continue
             projected_impact = {
@@ -2347,16 +2440,15 @@ def roadmap_outline_projection(
             "order": change.get("order"),
             "intent": change.get("intent"),
             "stage": change.get("stage"),
-            "depends_on": [
-                dependency
-                for dependency in (
+            "depends_on": _list_or_empty(
+                (
                     legacy_change_dependencies.get(
                         str(change.get("name")), []
                     )
                     if legacy_projection
                     else change.get("depends_on", [])
                 )
-            ],
+            ),
             "capability_impacts": projected_impacts,
             "evidence_sections": sorted(evidence_sections),
         }
@@ -2390,7 +2482,13 @@ def roadmap_outline_projection(
                 "introduced_by": capability.get("introduced_by"),
             }
             for capability in sorted(
-                roadmap.get("capabilities", []),
+                (
+                    item
+                    for item in _list_or_empty(
+                        roadmap.get("capabilities", [])
+                    )
+                    if isinstance(item, dict)
+                ),
                 key=lambda item: item.get("id", ""),
             )
         ],
@@ -2569,11 +2667,650 @@ def _forward_test_digest(entry: Dict[str, Any]) -> str:
     )
 
 
+def _artifact_source_usage(
+    change: Dict[str, Any],
+) -> Dict[str, Dict[str, Any]]:
+    """Collect the exact artifact surfaces that consume each source section."""
+    usage: Dict[str, Dict[str, Any]] = {}
+
+    def add(
+        ref: Any,
+        artifact_use: str,
+        capability: Optional[str] = None,
+        seed_name: Optional[str] = None,
+    ) -> None:
+        if not isinstance(ref, dict):
+            return
+        section_id = ref.get("section_id")
+        if not isinstance(section_id, str):
+            return
+        entry = usage.setdefault(
+            section_id,
+            {
+                "uses": set(),
+                "read_classes": set(),
+                "spec_capabilities": set(),
+                "seed_names_by_capability": {},
+            },
+        )
+        entry["uses"].add(artifact_use)
+        read_class = ref.get("read_class")
+        if isinstance(read_class, str):
+            entry["read_classes"].add(read_class)
+        if artifact_use == "specs" and isinstance(capability, str):
+            entry["spec_capabilities"].add(capability)
+        if (
+            isinstance(capability, str)
+            and isinstance(seed_name, str)
+        ):
+            entry["seed_names_by_capability"].setdefault(
+                capability, set()
+            ).add(seed_name)
+
+    def add_contract(
+        contract: Any,
+        artifact_use: str,
+        capability: Optional[str] = None,
+    ) -> None:
+        if not isinstance(contract, dict):
+            return
+        for bucket in (
+            "must_read",
+            "related_read",
+            "negative_and_deferred_read",
+        ):
+            refs = contract.get(bucket, [])
+            if not isinstance(refs, list):
+                continue
+            for ref in refs:
+                add(ref, artifact_use, capability)
+
+    brief = change.get("artifact_brief", {})
+    if not isinstance(brief, dict):
+        return usage
+    for artifact_use in ("proposal", "design", "tasks"):
+        artifact = brief.get(artifact_use, {})
+        if isinstance(artifact, dict):
+            add_contract(
+                artifact.get("source_contract"), artifact_use
+            )
+    specs = brief.get("specs", [])
+    if isinstance(specs, list):
+        for spec in specs:
+            if not isinstance(spec, dict):
+                continue
+            capability = spec.get("capability")
+            add_contract(
+                spec.get("source_contract"),
+                "specs",
+                capability if isinstance(capability, str) else None,
+            )
+            seeds = spec.get("requirement_seeds", [])
+            if not isinstance(seeds, list):
+                continue
+            for seed in seeds:
+                if not isinstance(seed, dict):
+                    continue
+                seed_name = seed.get("name")
+                refs = seed.get("source_refs", [])
+                if not isinstance(refs, list):
+                    continue
+                for ref in refs:
+                    add(
+                        ref,
+                        "specs",
+                        (
+                            capability
+                            if isinstance(capability, str)
+                            else None
+                        ),
+                        (
+                            seed_name
+                            if isinstance(seed_name, str)
+                            else None
+                        ),
+                    )
+    return usage
+
+
+def _validate_legacy_source_evidence_corrections(
+    corrections_value: Any,
+    roadmap: Dict[str, Any],
+    winner_outline: Dict[str, Any],
+    source_index: Dict[str, Any],
+    reporter: Reporter,
+    path: str,
+) -> None:
+    """Close every legacy-to-full source evidence addition against a QA ledger."""
+    corrections = _as_list(corrections_value, reporter, path)
+    winner_changes = _list_or_empty(
+        winner_outline.get("changes", [])
+    )
+    outline_changes = {
+        change.get("name"): change
+        for change in winner_changes
+        if isinstance(change, dict)
+        and isinstance(change.get("name"), str)
+    }
+    roadmap_changes = _list_or_empty(roadmap.get("changes", []))
+    full_changes = {
+        change.get("name"): change
+        for change in roadmap_changes
+        if isinstance(change, dict)
+        and isinstance(change.get("name"), str)
+    }
+    expected_additions: Set[Tuple[str, str]] = set()
+    usage_by_change: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for change_name, outline_change in outline_changes.items():
+        outline_evidence = _list_or_empty(
+            outline_change.get("evidence_sections", [])
+        )
+        old_sections = {
+            section_id
+            for section_id in outline_evidence
+            if isinstance(section_id, str)
+        }
+        full_change = full_changes.get(change_name, {})
+        new_sections: Set[str] = set()
+        _section_ids(
+            full_change.get("artifact_brief", {}), new_sections
+        )
+        removed = old_sections - new_sections
+        if removed:
+            reporter.error(
+                "legacy-source-evidence-removal",
+                path,
+                "{} removes preserved evidence sections {}".format(
+                    change_name, ", ".join(sorted(removed))
+                ),
+            )
+        expected_additions.update(
+            (change_name, section_id)
+            for section_id in new_sections - old_sections
+        )
+        usage_by_change[change_name] = _artifact_source_usage(
+            full_change
+        )
+
+    winner_coverage = winner_outline.get("coverage_summary", {})
+    if not isinstance(winner_coverage, dict):
+        winner_coverage = {}
+    winner_links = winner_coverage.get("capability_links", {})
+    if not isinstance(winner_links, dict):
+        winner_links = {}
+    old_links = {
+        section_id: {
+            capability
+            for capability in capability_ids
+            if isinstance(capability, str)
+        }
+        for section_id, capability_ids in winner_links.items()
+        if isinstance(section_id, str)
+        and isinstance(capability_ids, list)
+    }
+    roadmap_coverage = roadmap.get("coverage", {})
+    if not isinstance(roadmap_coverage, dict):
+        roadmap_coverage = {}
+    roadmap_assignments = _list_or_empty(
+        roadmap_coverage.get("assignments", [])
+    )
+    new_links = {
+        assignment.get("section_id"): {
+            capability
+            for capability in assignment.get("capabilities", [])
+            if isinstance(capability, str)
+        }
+        for assignment in roadmap_assignments
+        if isinstance(assignment, dict)
+        and isinstance(assignment.get("section_id"), str)
+        and isinstance(assignment.get("capabilities"), list)
+    }
+    removed_links = {
+        (section_id, capability)
+        for section_id, capabilities in old_links.items()
+        for capability in capabilities - new_links.get(section_id, set())
+    }
+    if removed_links:
+        reporter.error(
+            "legacy-source-coverage-link-removal",
+            path,
+            "source-evidence corrections are additive only; removed {}".format(
+                ", ".join(
+                    "{} -> {}".format(section_id, capability)
+                    for section_id, capability in sorted(removed_links)
+                )
+            ),
+        )
+    expected_link_additions = {
+        (section_id, capability)
+        for section_id, capabilities in new_links.items()
+        for capability in capabilities - old_links.get(section_id, set())
+    }
+
+    _, indexed_sections = _index_maps(source_index)
+    recorded_additions: Set[Tuple[str, str]] = set()
+    recorded_link_additions: Set[Tuple[str, str]] = set()
+    recorded_link_changes: Dict[Tuple[str, str], Set[str]] = {}
+    seen_records: Set[Tuple[str, str, str]] = set()
+    record_capabilities: Dict[Tuple[str, str], Set[str]] = {}
+    for index, correction in enumerate(corrections):
+        correction_path = "{}[{}]".format(path, index)
+        if not isinstance(correction, dict):
+            reporter.error(
+                "type", correction_path, "must be an object"
+            )
+            continue
+        _reject_unknown(
+            correction,
+            {
+                "change",
+                "capability",
+                "section_id",
+                "content_sha256",
+                "read_class",
+                "uses",
+                "seed_names",
+                "coverage_link_added",
+                "rationale",
+                "disposition",
+                "delta_sha256",
+            },
+            reporter,
+            correction_path,
+        )
+        change_name = _require_text(
+            correction, "change", reporter, correction_path
+        )
+        capability = _require_text(
+            correction, "capability", reporter, correction_path
+        )
+        section_id = _require_text(
+            correction, "section_id", reporter, correction_path
+        )
+        content_sha = _require_text(
+            correction, "content_sha256", reporter, correction_path
+        )
+        read_class = _require_text(
+            correction, "read_class", reporter, correction_path
+        )
+        _require_text(
+            correction, "rationale", reporter, correction_path
+        )
+        _require_text(
+            correction, "disposition", reporter, correction_path
+        )
+        record_key = (change_name, capability, section_id)
+        if record_key in seen_records:
+            reporter.error(
+                "duplicate-legacy-source-evidence-correction",
+                correction_path,
+                "{} / {} / {}".format(*record_key),
+            )
+        seen_records.add(record_key)
+        pair = (change_name, section_id)
+        if pair in expected_additions:
+            recorded_additions.add(pair)
+        record_capabilities.setdefault(pair, set()).add(capability)
+
+        full_change = full_changes.get(change_name, {})
+        full_impacts = _list_or_empty(
+            full_change.get("capability_impacts", [])
+        )
+        impacted_capabilities = {
+            impact.get("capability")
+            for impact in full_impacts
+            if isinstance(impact, dict)
+            and isinstance(impact.get("capability"), str)
+        }
+        if capability not in impacted_capabilities:
+            reporter.error(
+                "legacy-source-evidence-capability",
+                "{}.capability".format(correction_path),
+                "must be impacted by the corrected change",
+            )
+        indexed_entry = indexed_sections.get(section_id)
+        if indexed_entry is None:
+            reporter.error(
+                "unknown-section",
+                "{}.section_id".format(correction_path),
+                section_id,
+            )
+        elif content_sha != indexed_entry[1].get("content_sha256"):
+            reporter.error(
+                "legacy-source-evidence-content-digest",
+                "{}.content_sha256".format(correction_path),
+                "must bind the current indexed source section",
+            )
+        if not re.fullmatch(r"[0-9a-f]{64}", content_sha or ""):
+            reporter.error(
+                "legacy-source-evidence-content-digest-format",
+                "{}.content_sha256".format(correction_path),
+                "must be a lowercase SHA-256",
+            )
+        if read_class not in READ_CLASSES:
+            reporter.error(
+                "legacy-source-evidence-read-class",
+                "{}.read_class".format(correction_path),
+                "must be one of {}".format(
+                    ", ".join(sorted(READ_CLASSES))
+                ),
+            )
+
+        uses = _as_list(
+            correction.get("uses"),
+            reporter,
+            "{}.uses".format(correction_path),
+        )
+        seed_names = _as_list(
+            correction.get("seed_names"),
+            reporter,
+            "{}.seed_names".format(correction_path),
+        )
+        if (
+            not uses
+            or any(
+                not isinstance(item, str)
+                or item not in ARTIFACT_NAMES
+                for item in uses
+            )
+            or len(uses) != len(set(uses))
+        ):
+            reporter.error(
+                "legacy-source-evidence-uses",
+                "{}.uses".format(correction_path),
+                "must be a unique non-empty subset of proposal/specs/design/tasks",
+            )
+        if any(
+            not isinstance(item, str)
+            or not item.strip()
+            or item != item.strip()
+            for item in seed_names
+        ) or len(seed_names) != len(set(seed_names)):
+            reporter.error(
+                "legacy-source-evidence-seed-names",
+                "{}.seed_names".format(correction_path),
+                "must contain unique trimmed requirement seed names",
+            )
+
+        actual_usage = usage_by_change.get(change_name, {}).get(
+            section_id, {}
+        )
+        actual_uses = actual_usage.get("uses", set())
+        actual_read_classes = actual_usage.get(
+            "read_classes", set()
+        )
+        actual_seed_names = actual_usage.get(
+            "seed_names_by_capability", {}
+        ).get(capability, set())
+        if set(uses) != actual_uses:
+            reporter.error(
+                "legacy-source-evidence-use-mismatch",
+                "{}.uses".format(correction_path),
+                "must exactly equal actual corrected artifact uses {}".format(
+                    sorted(actual_uses)
+                ),
+            )
+        if {read_class} != actual_read_classes:
+            reporter.error(
+                "legacy-source-evidence-read-class-mismatch",
+                "{}.read_class".format(correction_path),
+                "must exactly equal actual corrected read classes {}".format(
+                    sorted(actual_read_classes)
+                ),
+            )
+        if set(seed_names) != actual_seed_names:
+            reporter.error(
+                "legacy-source-evidence-seed-mismatch",
+                "{}.seed_names".format(correction_path),
+                "must exactly equal corrected seeds for this capability {}".format(
+                    sorted(actual_seed_names)
+                ),
+            )
+        if actual_seed_names:
+            impact = next(
+                (
+                    item
+                    for item in _list_or_empty(
+                        full_change.get("capability_impacts", [])
+                    )
+                    if isinstance(item, dict)
+                    and item.get("capability") == capability
+                ),
+                {},
+            )
+            operations_by_target: Dict[
+                str, List[Dict[str, Any]]
+            ] = {}
+            for operation in _list_or_empty(
+                impact.get("requirement_ops", [])
+            ):
+                if not isinstance(operation, dict):
+                    continue
+                target = operation_target(operation)
+                if isinstance(target, str):
+                    operations_by_target.setdefault(
+                        target, []
+                    ).append(operation)
+            refinements_by_operation = {
+                refinement.get("operation_sha256"): refinement
+                for refinement in _list_or_empty(
+                    impact.get("requirement_refinements", [])
+                )
+                if isinstance(refinement, dict)
+                and isinstance(
+                    refinement.get("operation_sha256"), str
+                )
+            }
+            for seed_name in sorted(actual_seed_names):
+                seed_operations = operations_by_target.get(
+                    seed_name, []
+                )
+                if not seed_operations:
+                    reporter.error(
+                        "legacy-source-evidence-seed-operation",
+                        "{}.seed_names".format(correction_path),
+                        "corrected seed '{}' has no target operation".format(
+                            seed_name
+                        ),
+                    )
+                for operation in seed_operations:
+                    operation_digest = requirement_operation_digest(
+                        change_name, capability, operation
+                    )
+                    refinement = refinements_by_operation.get(
+                        operation_digest, {}
+                    )
+                    refinement_sections = {
+                        ref.get("section_id")
+                        for ref in _list_or_empty(
+                            refinement.get("source_refs", [])
+                        )
+                        if isinstance(ref, dict)
+                        and ref.get("use_for") == "refinement"
+                        and ref.get("read_class") == "must-read"
+                    }
+                    if (
+                        refinement.get("kind")
+                        != "source-correction"
+                        or section_id not in refinement_sections
+                        or not isinstance(
+                            refinement.get("qa_disposition"), str
+                        )
+                        or not refinement.get(
+                            "qa_disposition", ""
+                        ).strip()
+                    ):
+                        reporter.error(
+                            "legacy-source-evidence-refinement-binding",
+                            correction_path,
+                            "corrected seed '{}' must bind this section through a source-correction refinement and QA disposition".format(
+                                seed_name
+                            ),
+                        )
+        spec_capabilities = actual_usage.get(
+            "spec_capabilities", set()
+        )
+        if (
+            actual_uses == {"specs"}
+            and capability not in spec_capabilities
+        ):
+            reporter.error(
+                "legacy-source-evidence-owner-mismatch",
+                "{}.capability".format(correction_path),
+                "spec-only evidence must be owned by a capability whose spec consumes it",
+            )
+
+        coverage_link_added = correction.get(
+            "coverage_link_added"
+        )
+        if not isinstance(coverage_link_added, bool):
+            reporter.error(
+                "legacy-source-evidence-coverage-flag",
+                "{}.coverage_link_added".format(correction_path),
+                "must be a boolean",
+            )
+        elif coverage_link_added:
+            recorded_link_additions.add((section_id, capability))
+            recorded_link_changes.setdefault(
+                (section_id, capability), set()
+            ).add(change_name)
+            capability_record = next(
+                (
+                    item
+                    for item in _list_or_empty(
+                        roadmap.get("capabilities", [])
+                    )
+                    if isinstance(item, dict)
+                    and item.get("id") == capability
+                ),
+                {},
+            )
+            capability_sections = {
+                ref.get("section_id")
+                for ref in _list_or_empty(
+                    capability_record.get("source_refs", [])
+                )
+                if isinstance(ref, dict)
+                and ref.get("use_for") == "capability"
+                and ref.get("read_class") == read_class
+            }
+            if section_id not in capability_sections:
+                reporter.error(
+                    "legacy-source-evidence-capability-binding",
+                    correction_path,
+                    "an added coverage capability link must bind the same section in capability source_refs",
+                )
+        link_pair = (section_id, capability)
+        if (
+            pair not in expected_additions
+            and not (
+                coverage_link_added is True
+                and link_pair in expected_link_additions
+            )
+        ):
+            reporter.error(
+                "unexpected-legacy-source-evidence-correction",
+                correction_path,
+                "must describe a new evidence section or an exact additive coverage capability link",
+            )
+        expected_delta_digest = _canonical_digest(
+            {
+                key: value
+                for key, value in correction.items()
+                if key != "delta_sha256"
+            }
+        )
+        if correction.get("delta_sha256") != expected_delta_digest:
+            reporter.error(
+                "legacy-source-evidence-correction-digest",
+                "{}.delta_sha256".format(correction_path),
+                "must content-address the exact source evidence delta and disposition",
+            )
+
+    if recorded_additions != expected_additions:
+        reporter.error(
+            "legacy-source-evidence-correction-closure",
+            path,
+            "must record every and only added evidence section; expected {}, recorded {}".format(
+                sorted(expected_additions), sorted(recorded_additions)
+            ),
+        )
+    for pair in expected_additions:
+        usage = usage_by_change.get(pair[0], {}).get(
+            pair[1], {}
+        )
+        spec_capabilities = usage.get(
+            "spec_capabilities", set()
+        )
+        impacted_capabilities = {
+            impact.get("capability")
+            for impact in _list_or_empty(
+                full_changes.get(pair[0], {}).get(
+                    "capability_impacts", []
+                )
+            )
+            if isinstance(impact, dict)
+            and isinstance(impact.get("capability"), str)
+        }
+        link_capabilities = {
+            capability
+            for section_id, capability in expected_link_additions
+            if section_id == pair[1]
+            and capability in impacted_capabilities
+        }
+        required_capabilities = (
+            spec_capabilities | link_capabilities
+        )
+        actual_capabilities = record_capabilities.get(pair, set())
+        exact_capabilities = (
+            actual_capabilities == required_capabilities
+            if required_capabilities
+            else len(actual_capabilities) == 1
+        )
+        if not exact_capabilities:
+            reporter.error(
+                "legacy-source-evidence-spec-capability-closure",
+                path,
+                "{} / {} must record exactly the accountable capabilities {}; actual {}".format(
+                    pair[0],
+                    pair[1],
+                    (
+                        sorted(required_capabilities)
+                        if required_capabilities
+                        else "one impacted owner"
+                    ),
+                    sorted(actual_capabilities),
+                ),
+            )
+    if recorded_link_additions != expected_link_additions:
+        reporter.error(
+            "legacy-source-evidence-coverage-closure",
+            path,
+            "coverage_link_added must record every and only additive capability link; expected {}, recorded {}".format(
+                sorted(expected_link_additions),
+                sorted(recorded_link_additions),
+            ),
+        )
+    for link_pair in expected_link_additions:
+        changes = recorded_link_changes.get(link_pair, set())
+        if len(changes) != 1:
+            reporter.error(
+                "legacy-source-evidence-coverage-owner-closure",
+                path,
+                "{} -> {} must have exactly one consuming change owner; actual {}".format(
+                    link_pair[0],
+                    link_pair[1],
+                    sorted(changes),
+                ),
+            )
+
+
 def validate_outline_compatibility(
     compatibility: Any,
     roadmap: Dict[str, Any],
     winner_outline: Dict[str, Any],
     winner_digest: str,
+    source_index: Dict[str, Any],
     reporter: Reporter,
 ) -> bool:
     """Require an explicit, narrow compatibility record for preserved v1 outlines."""
@@ -2589,6 +3326,7 @@ def validate_outline_compatibility(
             "outline_sha256",
             "allowed_extensions",
             "dependency_corrections",
+            "source_evidence_corrections",
             "migration_verified",
         },
         reporter,
@@ -2638,12 +3376,23 @@ def validate_outline_compatibility(
         reporter,
         "{}.dependency_corrections".format(path),
     )
+    source_evidence_corrections = _as_list(
+        compatibility.get("source_evidence_corrections", []),
+        reporter,
+        "{}.source_evidence_corrections".format(path),
+    )
     if version != LEGACY_OUTLINE_SCHEMA_VERSION:
         if corrections:
             reporter.error(
                 "native-outline-dependency-corrections",
                 "{}.dependency_corrections".format(path),
                 "native v1.2 outlines must already contain their final dependency graph",
+            )
+        if source_evidence_corrections:
+            reporter.error(
+                "native-outline-source-evidence-corrections",
+                "{}.source_evidence_corrections".format(path),
+                "native v1.2 outlines must already contain their final source evidence",
             )
     else:
         outline_changes = {
@@ -2787,6 +3536,14 @@ def validate_outline_compatibility(
                 "{}.dependency_corrections".format(path),
                 "must record every and only dependency addition/removal/replacement, including phase-gate edges",
             )
+        _validate_legacy_source_evidence_corrections(
+            source_evidence_corrections,
+            roadmap,
+            winner_outline,
+            source_index,
+            reporter,
+            "{}.source_evidence_corrections".format(path),
+        )
     if compatibility.get("migration_verified") is not True:
         reporter.error(
             "outline-compatibility-unverified",
@@ -2810,12 +3567,14 @@ def validate_winner_refinements(
     native = (
         winner_outline.get("schema_version") == OUTLINE_SCHEMA_VERSION
     )
-    for outline_change in winner_outline.get("changes", []):
+    for outline_change in _list_or_empty(
+        winner_outline.get("changes", [])
+    ):
         if not isinstance(outline_change, dict):
             continue
         change_name = outline_change.get("name")
-        for outline_impact in outline_change.get(
-            "capability_impacts", []
+        for outline_impact in _list_or_empty(
+            outline_change.get("capability_impacts", [])
         ):
             if not isinstance(outline_impact, dict):
                 continue
@@ -2823,8 +3582,8 @@ def validate_winner_refinements(
             domain = (change_name, capability_id)
             slots: Dict[str, Dict[str, Any]] = {}
             if native:
-                for summary in outline_impact.get(
-                    "requirement_summaries", []
+                for summary in _list_or_empty(
+                    outline_impact.get("requirement_summaries", [])
                 ):
                     if not isinstance(summary, dict):
                         continue
@@ -2836,7 +3595,9 @@ def validate_winner_refinements(
                         }
             else:
                 for op_index, op_name in enumerate(
-                    outline_impact.get("requirement_ops", [])
+                    _list_or_empty(
+                        outline_impact.get("requirement_ops", [])
+                    )
                 ):
                     if not isinstance(op_name, str):
                         continue
@@ -2855,7 +3616,7 @@ def validate_winner_refinements(
 
     full_changes = {
         change.get("name"): change
-        for change in roadmap.get("changes", [])
+        for change in _list_or_empty(roadmap.get("changes", []))
         if isinstance(change, dict)
     }
     used_slots: Dict[Tuple[str, str], Counter] = {
@@ -2867,7 +3628,9 @@ def validate_winner_refinements(
         full_impact = next(
             (
                 impact
-                for impact in full_change.get("capability_impacts", [])
+                for impact in _list_or_empty(
+                    full_change.get("capability_impacts", [])
+                )
                 if isinstance(impact, dict)
                 and impact.get("capability") == capability_id
             ),
@@ -2883,7 +3646,9 @@ def validate_winner_refinements(
                 "winner change/capability domain is missing from full roadmap",
             )
             continue
-        full_summaries = full_impact.get("requirement_summaries", [])
+        full_summaries = _list_or_empty(
+            full_impact.get("requirement_summaries", [])
+        )
         if native:
             normalized_full = sorted(
                 full_summaries,
@@ -2919,7 +3684,9 @@ def validate_winner_refinements(
 
         operations = [
             operation
-            for operation in full_impact.get("requirement_ops", [])
+            for operation in _list_or_empty(
+                full_impact.get("requirement_ops", [])
+            )
             if isinstance(operation, dict)
         ]
         operations_by_digest = {
@@ -2930,7 +3697,9 @@ def validate_winner_refinements(
         }
         mapped_operations: Set[str] = set()
         for refinement_index, refinement in enumerate(
-            full_impact.get("requirement_refinements", [])
+            _list_or_empty(
+                full_impact.get("requirement_refinements", [])
+            )
         ):
             refinement_path = (
                 "{}.requirement_refinements[{}]".format(
@@ -3017,9 +3786,13 @@ def revised_expansion_binding(
             str(impact.get("capability")),
             operation,
         )
-        for impact in change.get("capability_impacts", [])
+        for impact in _list_or_empty(
+            change.get("capability_impacts", [])
+        )
         if isinstance(impact, dict)
-        for operation in impact.get("requirement_ops", [])
+        for operation in _list_or_empty(
+            impact.get("requirement_ops", [])
+        )
         if isinstance(operation, dict)
     )
     return {
@@ -3106,7 +3879,9 @@ def _validate_forward_delta_contract(
     )
     impacts = {
         impact.get("capability"): impact
-        for impact in contract_change.get("capability_impacts", [])
+        for impact in _list_or_empty(
+            contract_change.get("capability_impacts", [])
+        )
         if isinstance(impact, dict)
         and isinstance(impact.get("capability"), str)
     }
@@ -3161,15 +3936,20 @@ def _validate_forward_delta_contract(
 
     seeds_by_capability: Dict[str, Dict[str, Dict[str, Any]]] = {}
     if phase == "revised-expansion":
+        artifact_brief = full_change.get("artifact_brief", {})
+        if not isinstance(artifact_brief, dict):
+            artifact_brief = {}
         seeds_by_capability = {
             spec.get("capability"): {
                 seed.get("name"): seed
-                for seed in spec.get("requirement_seeds", [])
+                for seed in _list_or_empty(
+                    spec.get("requirement_seeds", [])
+                )
                 if isinstance(seed, dict)
                 and isinstance(seed.get("name"), str)
             }
-            for spec in full_change.get("artifact_brief", {}).get(
-                "specs", []
+            for spec in _list_or_empty(
+                artifact_brief.get("specs", [])
             )
             if isinstance(spec, dict)
             and isinstance(spec.get("capability"), str)
@@ -3206,7 +3986,9 @@ def _validate_forward_delta_contract(
         if phase == "historical-comparison":
             summaries = [
                 item
-                for item in impact.get("requirement_summaries", [])
+                for item in _list_or_empty(
+                    impact.get("requirement_summaries", [])
+                )
                 if isinstance(item, dict)
             ]
             if summaries:
@@ -3227,7 +4009,9 @@ def _validate_forward_delta_contract(
             else:
                 declared_types = {
                     str(item)
-                    for item in impact.get("requirement_ops", [])
+                    for item in _list_or_empty(
+                        impact.get("requirement_ops", [])
+                    )
                     if isinstance(item, str)
                 }
                 actual_types = {key[0] for key in actual_keys}
@@ -3275,7 +4059,9 @@ def _validate_forward_delta_contract(
 
         operations = [
             operation
-            for operation in impact.get("requirement_ops", [])
+            for operation in _list_or_empty(
+                impact.get("requirement_ops", [])
+            )
             if isinstance(operation, dict)
         ]
         for conflict in requirement_operation_conflicts(operations):
@@ -4164,9 +4950,14 @@ def validate_forward_tests(
                     "must match the indexed source section",
                 )
         if phase == "historical-comparison":
+            outline_evidence = outline_change.get(
+                "evidence_sections", []
+            )
+            if not isinstance(outline_evidence, list):
+                outline_evidence = []
             expected_sections = {
                 item
-                for item in outline_change.get("evidence_sections", [])
+                for item in outline_evidence
                 if isinstance(item, str)
             }
         else:
@@ -4940,6 +5731,7 @@ def validate_selection_evidence(
                 roadmap,
                 winner_outline,
                 winner_digest,
+                source_index,
                 reporter,
             )
             refinement_ok = validate_winner_refinements(
@@ -4954,6 +5746,7 @@ def validate_selection_evidence(
             roadmap,
             {},
             str(winner_digest or ""),
+            source_index,
             reporter,
         )
     forward_ok = validate_forward_tests(
@@ -5848,8 +6641,11 @@ def validate_roadmap(
                 reporter,
                 "{}.requirement_refinements".format(impact_path),
             )
-            for refinement_index, refinement in enumerate(
+            impact_refinements = _list_or_empty(
                 impact.get("requirement_refinements", [])
+            )
+            for refinement_index, refinement in enumerate(
+                impact_refinements
             ):
                 if not isinstance(refinement, dict):
                     continue
@@ -5871,7 +6667,9 @@ def validate_roadmap(
                     registry=provenance_registry,
                 )
                 if refinement.get("kind") == "source-correction":
-                    for source_ref in refinement.get("source_refs", []):
+                    for source_ref in _list_or_empty(
+                        refinement.get("source_refs", [])
+                    ):
                         if isinstance(source_ref, dict) and isinstance(
                             source_ref.get("section_id"), str
                         ):
@@ -6227,7 +7025,10 @@ def validate_roadmap(
             effect = impact.get("capability_effect")
             expected_targets: List[str] = []
             target_operations: Dict[str, List[str]] = {}
-            for operation in impact.get("requirement_ops", []):
+            impact_operations = _list_or_empty(
+                impact.get("requirement_ops", [])
+            )
+            for operation in impact_operations:
                 if not isinstance(operation, dict):
                     continue
                 op_name = operation.get("op")
@@ -6286,7 +7087,7 @@ def validate_roadmap(
                     ),
                 )
             refinements = refinements_by_capability.get(cap_id, {})
-            for operation in impact.get("requirement_ops", []):
+            for operation in impact_operations:
                 if not isinstance(operation, dict):
                     continue
                 operation_digest = requirement_operation_digest(
@@ -6456,7 +7257,9 @@ def validate_roadmap(
         key=lambda item: item["order"],
     ):
         change_name = roadmap_change.get("name")
-        for impact in roadmap_change.get("capability_impacts", []):
+        for impact in _list_or_empty(
+            roadmap_change.get("capability_impacts", [])
+        ):
             if not isinstance(impact, dict):
                 continue
             capability_id = impact.get("capability")
@@ -6472,7 +7275,11 @@ def validate_roadmap(
                 "ADDED": 3,
             }
             ordered_operations = sorted(
-                enumerate(impact.get("requirement_ops", [])),
+                enumerate(
+                    _list_or_empty(
+                        impact.get("requirement_ops", [])
+                    )
+                ),
                 key=lambda indexed: (
                     apply_priority.get(
                         indexed[1].get("op")

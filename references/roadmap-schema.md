@@ -410,16 +410,20 @@ Winner compatibility:
   "allowed_extensions": [
     "forward-test-evidence",
     "qa-approved-dependency-corrections",
+    "qa-approved-source-evidence-corrections",
     "requirement-refinements",
     "skill-provenance",
     "stage-gates"
   ],
   "dependency_corrections": [],
+  "source_evidence_corrections": [],
   "migration_verified": true
 }
 ```
 
-Native mode uses `native-v1.2`, no extensions, and no corrections.
+Native mode uses `native-v1.2`, no extensions, and both correction arrays are empty. For backward
+compatibility with earlier schema-1.2 records, an omitted `source_evidence_corrections` field is
+read as an empty array; new writers always emit it explicitly.
 
 For legacy mode, the validator computes the exact dependency diff between the preserved winner and
 full DAG, including phase-gate additions. Every diff has exactly one record:
@@ -443,6 +447,34 @@ full DAG, including phase-gate additions. Every diff has exactly one record:
 
 Actions are `add`, `remove`, and `replace`. Missing, forged, duplicate, or digest-drifted deltas
 fail.
+
+Independent QA may identify a direct source section that was omitted from a preserved legacy
+winner. Keep the winner bytes immutable and record each additive evidence delta:
+
+```json
+{
+  "change": "author-core-single-response-draft",
+  "capability": "flow-catalog-authoring",
+  "section_id": "sec-85fb4482d9c1a36e",
+  "content_sha256": "<indexed section digest>",
+  "read_class": "must-read",
+  "uses": ["specs"],
+  "seed_names": ["Maintain one editable Draft per flow"],
+  "coverage_link_added": true,
+  "rationale": "Independent QA identified omitted direct authority.",
+  "disposition": "Accepted without rewriting the preserved winner.",
+  "delta_sha256": "<digest excluding this field>"
+}
+```
+
+The validator derives the real legacy-to-full differences. Original evidence and capability links
+cannot be removed, coverage classes cannot change, and every new evidence section and capability
+link must be recorded exactly. `uses` and `seed_names` must equal the actual artifact placements.
+A corrected seed must also bind the section through its content-addressed
+`source-correction` refinement and QA disposition. The projection removes only those validated
+additions before comparing with the preserved winner; unknown, missing, duplicate, misplaced,
+stale, or digest-drifted records fail closed. When `coverage_link_added` is true, the capability's
+own source references must bind the same section and read class.
 
 ## Selection and forward-test evidence
 
@@ -713,6 +745,9 @@ kind is exactly `forward-test-bootstrap-workspace` with `propose_eligible: false
 evidence materialization inputs and the fixed baseline-spec → change → archive → post-spec replay,
 never ordinary `artifacts`, `operation_handoffs`, or refinement contracts. Ordinary resolution
 returns exactly `resolved-change-packet` with `propose_eligible: true`. Bootstrap output is never
-valid for ordinary propose.
+valid for ordinary propose. Bootstrap does not resolve propose-time predecessor authority, but it
+does statically surface every direct `implemented` edge as an `UNVERIFIED` top-level and acceptance
+evidence `apply_precondition`; any such edge sets `apply_eligible: false`. The fixed replay never
+counts as implementation evidence.
 
 Any non-zero exit blocks `openspec-propose`.

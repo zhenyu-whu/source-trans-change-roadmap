@@ -21,6 +21,7 @@
     "outline_sha256": "<selected outline digest>",
     "allowed_extensions": [],
     "dependency_corrections": [],
+    "source_evidence_corrections": [],
     "migration_verified": true
   },
   "preserved_legacy_outlines": [],
