@@ -7,7 +7,7 @@
   "milestone": "p0-complete",
   "after_change": "<direct phase-edge anchor>",
   "requirements_sha256": "<canonical stage_gate.requirements digest>",
-  "archive_set_sha256": "<canonical digest of every recomputed archive path and tree digest>",
+  "archive_set_sha256": "<canonical roadmap-order digest of every discovered non-target roadmap archive path and tree digest>",
   "outcome_receipts": [
     {
       "change": "<every required predecessor change>",

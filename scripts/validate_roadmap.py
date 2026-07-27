@@ -1174,13 +1174,38 @@ def requirement_operation_conflicts(
                     if previous.get("op") == "MODIFIED"
                     else operation
                 )
-                if (
+                matching_chain_identity = (
                     chain_pair
-                    and not previous.get("chain_consumed")
                     and rename_operation.get("to") == identity
                     and modified_operation.get("requirement") == identity
-                ):
+                )
+                legal_ordered_chain = (
+                    matching_chain_identity
+                    and previous.get("op") == "RENAMED"
+                    and op_name == "MODIFIED"
+                    and previous.get("operation_index") + 1
+                    == operation_index
+                    and not previous.get("chain_consumed")
+                )
+                if legal_ordered_chain:
                     previous["chain_consumed"] = True
+                    continue
+                if matching_chain_identity:
+                    failures.append(
+                        {
+                            "code": "requirement-rename-modify-order",
+                            "operation_index": operation_index,
+                            "other_operation_index": previous[
+                                "operation_index"
+                            ],
+                            "identity": identity,
+                            "message": (
+                                "RENAMED(old→new) may share 'new' only with "
+                                "the immediately following MODIFIED(new); "
+                                "reverse or separated declaration order is invalid"
+                            ),
+                        }
+                    )
                     continue
                 failures.append(
                     {
@@ -3178,6 +3203,14 @@ def _validate_forward_delta_contract(
             for operation in impact.get("requirement_ops", [])
             if isinstance(operation, dict)
         ]
+        for conflict in requirement_operation_conflicts(operations):
+            reporter.error(
+                "forward-test-requirement-operation-conflict",
+                "{}.artifacts".format(path),
+                "{} roadmap operation sequence is invalid: {}".format(
+                    capability, conflict["message"]
+                ),
+            )
         expected_keys = [
             _expected_operation_key(operation) for operation in operations
         ]

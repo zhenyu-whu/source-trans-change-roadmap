@@ -632,6 +632,17 @@ def _read_external_trust_policy(
                 "message": "supplemental outcome checks require an explicit external trust policy",
             }
         ]
+    if not Path(policy_path).is_absolute():
+        return None, [
+            {
+                "code": "gate-trust-policy-not-absolute",
+                "path": str(policy_path),
+                "message": (
+                    "gate trust policy path must be explicitly absolute; "
+                    "relative paths are never resolved into trust roots"
+                ),
+            }
+        ]
     lexical_absolute = Path(os.path.abspath(os.fspath(policy_path)))
     absolute = Path(os.path.realpath(str(lexical_absolute)))
     root_absolute = Path(os.path.realpath(os.fspath(root)))
@@ -843,6 +854,56 @@ def _run_gate_verifier(
     evidence_sha = hashlib.sha256(evidence_bytes).hexdigest()
     if evidence_sha != check["evidence_sha256"]:
         return "evidence artifact digest differs from the receipt"
+    try:
+        evidence = json.loads(evidence_bytes.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        return "evidence artifact is not canonical JSON: {}".format(error)
+    expected_evidence_fields = {
+        "schema_version",
+        "kind",
+        "check_id",
+        "gate",
+        "subject",
+        "archive_set_sha256",
+        "producer",
+        "command",
+        "observed_at",
+        "commit",
+        "outcome",
+    }
+    if (
+        not isinstance(evidence, dict)
+        or set(evidence) != expected_evidence_fields
+    ):
+        return "evidence artifact fields do not match the canonical gate envelope"
+    evidence_bindings = {
+        "schema_version": "1.0",
+        "kind": "openspec-gate-outcome-evidence",
+        "check_id": check["id"],
+        "gate": gate.get("id"),
+        "subject": gate.get("milestone"),
+        "archive_set_sha256": archive_set_sha256,
+        "producer": verifier["id"],
+        "command": verifier["command"],
+        "observed_at": check["observed_at"],
+        "commit": check["commit"],
+    }
+    if any(
+        evidence.get(field) != expected
+        for field, expected in evidence_bindings.items()
+    ):
+        return (
+            "evidence envelope does not bind the receipt revision, "
+            "verifier, gate, milestone, and archive set"
+        )
+    outcome = evidence.get("outcome")
+    if not (
+        isinstance(outcome, str)
+        and bool(outcome.strip())
+        or isinstance(outcome, (dict, list))
+        and bool(outcome)
+    ):
+        return "evidence envelope outcome must be non-empty text/object/array"
     timeout = verifier["timeout_seconds"]
     arguments = [
         str(executable),
@@ -860,6 +921,8 @@ def _run_gate_verifier(
         archive_set_sha256,
         "--evidence-sha256",
         evidence_sha,
+        "--revision",
+        check["commit"],
     ]
     try:
         process = subprocess.run(
@@ -892,14 +955,18 @@ def _run_gate_verifier(
         "subject": gate["milestone"],
         "evidence_sha256": evidence_sha,
         "archive_set_sha256": archive_set_sha256,
+        "revision": check["commit"],
     }
     if result != expected_result:
-        return "trusted verifier output does not bind the exact evidence and archive set"
+        return (
+            "trusted verifier output does not bind the exact evidence, "
+            "archive set, and revision"
+        )
     return None
 
 
 def _archived_change_directory(
-    root: Path, change_name: str
+    root: Path, change_name: str, *, required: bool = True
 ) -> Tuple[Optional[Path], List[Dict[str, Any]]]:
     failures: List[Dict[str, Any]] = []
     archive_parent = root / "openspec" / "changes" / "archive"
@@ -908,6 +975,17 @@ def _archived_change_directory(
         current = current / part
         try:
             metadata = current.lstat()
+        except FileNotFoundError:
+            if not required:
+                return None, []
+            return None, [
+                {
+                    "code": "archive-root-unreadable",
+                    "change": change_name,
+                    "path": str(current.relative_to(root)),
+                    "message": "required archive path does not exist",
+                }
+            ]
         except OSError as error:
             return None, [
                 {
@@ -961,6 +1039,8 @@ def _archived_change_directory(
             )
             continue
         matches.append(entry)
+    if len(matches) == 0 and not required and not failures:
+        return None, []
     if len(matches) != 1:
         failures.append(
             {
@@ -997,6 +1077,27 @@ def _archived_change_directory(
     return matches[0], failures
 
 
+def _target_archive_precondition(
+    root: Path, change_name: str
+) -> List[Dict[str, Any]]:
+    archived, failures = _archived_change_directory(
+        root, change_name, required=False
+    )
+    if archived is not None:
+        failures.append(
+            {
+                "code": "target-change-already-archived",
+                "change": change_name,
+                "path": str(archived.relative_to(root)),
+                "message": (
+                    "an ordinary propose target must not already have a "
+                    "canonical archive directory"
+                ),
+            }
+        )
+    return failures
+
+
 def _parsed_operation_keys(parsed: Dict[str, Any]) -> List[Tuple[str, ...]]:
     result: List[Tuple[str, ...]] = []
     for operation in ("ADDED", "MODIFIED", "REMOVED"):
@@ -1024,12 +1125,13 @@ def _roadmap_operation_keys(impact: Dict[str, Any]) -> List[Tuple[str, ...]]:
     return result
 
 
-def _verify_archived_sync(
+def _verify_archived_delta(
     root: Path,
     roadmap_change: Dict[str, Any],
     archive_directory: Path,
-) -> List[Dict[str, Any]]:
+) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
     failures: List[Dict[str, Any]] = []
+    parsed_by_capability: Dict[str, Dict[str, Any]] = {}
     impact_by_capability = {
         impact["capability"]: impact
         for impact in roadmap_change.get("capability_impacts", [])
@@ -1038,7 +1140,7 @@ def _verify_archived_sync(
     try:
         delta_entries = list(delta_root.iterdir())
     except OSError as error:
-        return [
+        return {}, [
             {
                 "code": "archived-delta-root-unreadable",
                 "change": roadmap_change["name"],
@@ -1080,7 +1182,20 @@ def _verify_archived_sync(
                 }
             )
             continue
-        parsed_delta = parse_delta_spec(delta_bytes.decode("utf-8"))
+        try:
+            delta_text = delta_bytes.decode("utf-8")
+        except UnicodeDecodeError as error:
+            failures.append(
+                {
+                    "code": "archived-delta-invalid-utf8",
+                    "change": roadmap_change["name"],
+                    "capability": capability,
+                    "path": delta_relative,
+                    "message": str(error),
+                }
+            )
+            continue
+        parsed_delta = parse_delta_spec(delta_text)
         if parsed_delta["errors"]:
             failures.append(
                 {
@@ -1090,6 +1205,7 @@ def _verify_archived_sync(
                 }
             )
             continue
+        parsed_by_capability[capability] = parsed_delta
         if sorted(_parsed_operation_keys(parsed_delta)) != sorted(
             _roadmap_operation_keys(impact)
         ):
@@ -1100,81 +1216,18 @@ def _verify_archived_sync(
                     "message": "archived delta operations differ from the canonical roadmap",
                 }
             )
-        main_relative = "openspec/specs/{}/spec.md".format(capability)
-        main_bytes, error = _read_safe_project_file(root, main_relative)
-        if error is not None or main_bytes is None:
+        conflicts = requirement_operation_conflicts(
+            impact.get("requirement_ops", [])
+        )
+        for conflict in conflicts:
             failures.append(
                 {
-                    "code": "synced-main-spec-unreadable",
+                    "code": conflict["code"],
+                    "change": roadmap_change["name"],
                     "capability": capability,
-                    "path": main_relative,
-                    "message": error,
+                    "message": conflict["message"],
                 }
             )
-            continue
-        parsed_main = parse_main_spec(main_bytes.decode("utf-8"))
-        if parsed_main["errors"]:
-            failures.append(
-                {
-                    "code": "synced-main-spec-invalid",
-                    "capability": capability,
-                    "message": "; ".join(parsed_main["errors"]),
-                }
-            )
-            continue
-        main_by_name = {
-            requirement["name"]: requirement
-            for requirement in parsed_main["requirements"]
-        }
-        for added in parsed_delta["ADDED"]:
-            if (
-                added["name"] not in main_by_name
-                or main_by_name[added["name"]]["raw"] != added["raw"]
-            ):
-                failures.append(
-                    {
-                        "code": "archived-added-not-synced",
-                        "capability": capability,
-                        "requirement": added["name"],
-                        "message": "ADDED block is not present exactly in the main spec",
-                    }
-                )
-        for modified in parsed_delta["MODIFIED"]:
-            if (
-                modified["name"] not in main_by_name
-                or main_by_name[modified["name"]]["raw"]
-                != modified["raw"]
-            ):
-                failures.append(
-                    {
-                        "code": "archived-modified-not-synced",
-                        "capability": capability,
-                        "requirement": modified["name"],
-                        "message": "MODIFIED block is not present exactly in the main spec",
-                    }
-                )
-        for removed in parsed_delta["REMOVED"]:
-            if removed["name"] in main_by_name:
-                failures.append(
-                    {
-                        "code": "archived-removed-still-present",
-                        "capability": capability,
-                        "requirement": removed["name"],
-                        "message": "REMOVED requirement still exists in the main spec",
-                    }
-                )
-        for renamed in parsed_delta["RENAMED"]:
-            if (
-                renamed["from"] in main_by_name
-                or renamed["to"] not in main_by_name
-            ):
-                failures.append(
-                    {
-                        "code": "archived-rename-not-synced",
-                        "capability": capability,
-                        "message": "RENAMED FROM must be absent and TO present in the main spec",
-                    }
-                )
     if actual_capabilities != set(impact_by_capability):
         failures.append(
             {
@@ -1185,6 +1238,274 @@ def _verify_archived_sync(
                 "message": "archived delta capabilities must exactly match roadmap impacts",
             }
         )
+    return parsed_by_capability, failures
+
+
+def _rename_requirement_raw(
+    raw: str, old_name: str, new_name: str
+) -> Optional[str]:
+    old_heading = "### Requirement: {}".format(old_name)
+    new_heading = "### Requirement: {}".format(new_name)
+    lines = raw.splitlines()
+    if not lines or lines[0] != old_heading:
+        return None
+    lines[0] = new_heading
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _verify_cumulative_archived_sync(
+    root: Path,
+    ordered_archives: Sequence[
+        Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]
+    ],
+) -> List[Dict[str, Any]]:
+    """Fold archived deltas by roadmap/operation order, then close current main.
+
+    Historical archive blocks are not compared independently with the final
+    main spec: a later legitimate overlay may supersede them.  Instead this
+    derives the last-touch state for every affected requirement identity.
+    """
+
+    failures: List[Dict[str, Any]] = []
+    states: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    touched_capabilities: Set[str] = set()
+    last_change_by_capability: Dict[str, str] = {}
+
+    def fail(
+        code: str,
+        change_name: str,
+        capability: str,
+        requirement: str,
+        message: str,
+    ) -> None:
+        failures.append(
+            {
+                "code": code,
+                "change": change_name,
+                "capability": capability,
+                "requirement": requirement,
+                "message": message,
+            }
+        )
+
+    for roadmap_change, parsed_by_capability in ordered_archives:
+        change_name = roadmap_change["name"]
+        for impact in roadmap_change.get("capability_impacts", []):
+            capability = impact["capability"]
+            touched_capabilities.add(capability)
+            last_change_by_capability[capability] = change_name
+            capability_state = states.setdefault(capability, {})
+            parsed = parsed_by_capability.get(capability)
+            if parsed is None:
+                continue
+            parsed_lookup: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+            for operation in ("ADDED", "MODIFIED", "REMOVED"):
+                parsed_lookup.update(
+                    {
+                        (operation, item["name"]): item
+                        for item in parsed[operation]
+                    }
+                )
+            parsed_lookup.update(
+                {
+                    ("RENAMED", item["from"], item["to"]): item
+                    for item in parsed["RENAMED"]
+                }
+            )
+            for operation in impact.get("requirement_ops", []):
+                operation_name = operation.get("op")
+                if operation_name == "RENAMED":
+                    old_name = operation.get("from")
+                    new_name = operation.get("to")
+                    key = ("RENAMED", old_name, new_name)
+                    if key not in parsed_lookup:
+                        continue
+                    old_state = capability_state.get(old_name)
+                    new_state = capability_state.get(new_name)
+                    if old_state is not None and old_state["state"] == "absent":
+                        fail(
+                            "cumulative-archive-rename-source-absent",
+                            change_name,
+                            capability,
+                            str(old_name),
+                            "RENAMED source was made absent by an earlier archived change",
+                        )
+                        continue
+                    if new_state is not None and new_state["state"] != "absent":
+                        fail(
+                            "cumulative-archive-rename-target-collision",
+                            change_name,
+                            capability,
+                            str(new_name),
+                            "RENAMED target is already present after an earlier archived change",
+                        )
+                        continue
+                    capability_state[old_name] = {
+                        "state": "absent",
+                        "last_change": change_name,
+                    }
+                    if old_state is not None and old_state["state"] == "exact":
+                        renamed_raw = _rename_requirement_raw(
+                            old_state["raw"], old_name, new_name
+                        )
+                        if renamed_raw is None:
+                            fail(
+                                "cumulative-archive-rename-raw-invalid",
+                                change_name,
+                                capability,
+                                str(old_name),
+                                "known RENAMED source block has a non-canonical heading",
+                            )
+                            continue
+                        capability_state[new_name] = {
+                            "state": "exact",
+                            "raw": renamed_raw,
+                            "last_change": change_name,
+                        }
+                    else:
+                        capability_state[new_name] = {
+                            "state": "unknown-present",
+                            "last_change": change_name,
+                        }
+                    continue
+
+                requirement = operation.get("requirement")
+                parsed_item = parsed_lookup.get(
+                    (operation_name, requirement)
+                )
+                if parsed_item is None:
+                    continue
+                previous = capability_state.get(requirement)
+                if operation_name == "ADDED":
+                    if previous is not None and previous["state"] != "absent":
+                        fail(
+                            "cumulative-archive-add-collision",
+                            change_name,
+                            capability,
+                            str(requirement),
+                            "ADDED requirement is already present after an earlier archived change",
+                        )
+                        continue
+                    capability_state[requirement] = {
+                        "state": "exact",
+                        "raw": parsed_item["raw"],
+                        "last_change": change_name,
+                    }
+                elif operation_name == "MODIFIED":
+                    if previous is not None and previous["state"] == "absent":
+                        fail(
+                            "cumulative-archive-modify-absent",
+                            change_name,
+                            capability,
+                            str(requirement),
+                            "MODIFIED requirement was made absent by an earlier archived change",
+                        )
+                        continue
+                    capability_state[requirement] = {
+                        "state": "exact",
+                        "raw": parsed_item["raw"],
+                        "last_change": change_name,
+                    }
+                elif operation_name == "REMOVED":
+                    if previous is not None and previous["state"] == "absent":
+                        fail(
+                            "cumulative-archive-remove-absent",
+                            change_name,
+                            capability,
+                            str(requirement),
+                            "REMOVED requirement was already absent after an earlier archived change",
+                        )
+                        continue
+                    capability_state[requirement] = {
+                        "state": "absent",
+                        "last_change": change_name,
+                    }
+
+    for capability in sorted(touched_capabilities):
+        expected = states.get(capability, {})
+        main_relative = "openspec/specs/{}/spec.md".format(capability)
+        main_bytes, error = _read_safe_project_file(root, main_relative)
+        if error is not None or main_bytes is None:
+            failures.append(
+                {
+                    "code": "synced-main-spec-unreadable",
+                    "capability": capability,
+                    "path": main_relative,
+                    "message": (
+                        error
+                        or "every touched capability must retain a canonical main spec"
+                    ),
+                }
+            )
+            continue
+        try:
+            main_text = main_bytes.decode("utf-8")
+        except UnicodeDecodeError as error:
+            failures.append(
+                {
+                    "code": "synced-main-spec-invalid-utf8",
+                    "change": last_change_by_capability.get(capability),
+                    "capability": capability,
+                    "path": main_relative,
+                    "message": str(error),
+                }
+            )
+            continue
+        parsed_main = parse_main_spec(main_text)
+        if parsed_main["errors"]:
+            failures.append(
+                {
+                    "code": "synced-main-spec-invalid",
+                    "capability": capability,
+                    "message": "; ".join(parsed_main["errors"]),
+                }
+            )
+            continue
+        if is_placeholder_purpose(parsed_main["purpose"]):
+            failures.append(
+                {
+                    "code": "synced-main-spec-placeholder-purpose",
+                    "capability": capability,
+                    "path": main_relative,
+                    "message": (
+                        "synced main spec Purpose is empty, abbreviated, "
+                        "or still a placeholder directive"
+                    ),
+                }
+            )
+        main_by_name = {
+            requirement["name"]: requirement
+            for requirement in parsed_main["requirements"]
+        }
+        for requirement, expectation in sorted(expected.items()):
+            actual = main_by_name.get(requirement)
+            state = expectation["state"]
+            if state == "absent" and actual is not None:
+                fail(
+                    "cumulative-archive-requirement-still-present",
+                    expectation["last_change"],
+                    capability,
+                    requirement,
+                    "last-touch archive state requires the requirement to be absent",
+                )
+            elif state == "unknown-present" and actual is None:
+                fail(
+                    "cumulative-archive-renamed-target-missing",
+                    expectation["last_change"],
+                    capability,
+                    requirement,
+                    "RENAMED target must be present in the current main spec",
+                )
+            elif state == "exact" and (
+                actual is None or actual["raw"] != expectation["raw"]
+            ):
+                fail(
+                    "cumulative-archive-requirement-drift",
+                    expectation["last_change"],
+                    capability,
+                    requirement,
+                    "current main requirement differs from the cumulative last-touch archive block",
+                )
     return failures
 
 
@@ -1275,9 +1596,6 @@ def _resolve_authoritative_phase_gates(
             continue
         states_by_gate[gate_id] = state
     snapshots: List[Dict[str, Any]] = []
-    changes = {
-        item["name"]: item for item in roadmap.get("changes", [])
-    }
     roadmap_digest = _canonical_digest(roadmap)
     for gate in applicable:
         gate_id = gate["id"]
@@ -1399,42 +1717,141 @@ def _resolve_authoritative_phase_gates(
                     "message": "receipts must exactly cover every archived requirement change",
                 }
             )
+        roadmap_changes = sorted(
+            (
+                (index, item)
+                for index, item in enumerate(
+                    roadmap.get("changes", [])
+                )
+                if item.get("name") != change.get("name")
+            ),
+            key=lambda pair: (
+                pair[1].get("order", 10**9),
+                pair[0],
+                pair[1].get("name", ""),
+            ),
+        )
         archived_by_change: Dict[str, Path] = {}
+        parsed_archives: Dict[
+            str, Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]
+        ] = {}
         archive_records = []
-        for required_change in sorted(required_changes):
+        for _, roadmap_change in roadmap_changes:
+            archived_change = roadmap_change["name"]
             archived, archive_failures = _archived_change_directory(
-                root, required_change
+                root,
+                archived_change,
+                required=archived_change in required_changes,
             )
             for failure in archive_failures:
                 failure["stage_gate_id"] = gate_id
             failures.extend(archive_failures)
             if archived is None:
                 continue
-            archived_by_change[required_change] = archived
-            sync_failures = _verify_archived_sync(
-                root, changes[required_change], archived
+            archived_by_change[archived_change] = archived
+            parsed_delta, sync_failures = _verify_archived_delta(
+                root, roadmap_change, archived
             )
             for failure in sync_failures:
                 failure["stage_gate_id"] = gate_id
             failures.extend(sync_failures)
+            parsed_archives[archived_change] = (
+                roadmap_change,
+                parsed_delta,
+            )
             tree_sha, tree_failures = _safe_directory_digest(
                 root, archived
             )
             for failure in tree_failures:
                 failure["stage_gate_id"] = gate_id
-                failure["change"] = required_change
+                failure["change"] = archived_change
             failures.extend(tree_failures)
             if tree_sha is not None:
                 archive_records.append(
                     {
-                        "change": required_change,
+                        "change": archived_change,
                         "archive_path": str(archived.relative_to(root)),
                         "tree_sha256": tree_sha,
                     }
                 )
+
+        archived_names = set(archived_by_change)
+        for archived_change, (
+            roadmap_change,
+            _,
+        ) in parsed_archives.items():
+            for dependency in roadmap_change.get("depends_on", []):
+                dependency_name = dependency.get("change")
+                if dependency_name not in archived_names:
+                    failures.append(
+                        {
+                            "code": "archived-overlay-dependency-unmet",
+                            "stage_gate_id": gate_id,
+                            "change": archived_change,
+                            "dependency": dependency_name,
+                            "message": (
+                                "an archived roadmap overlay requires every "
+                                "declared predecessor to be archived"
+                            ),
+                        }
+                    )
+                if dependency.get("type") != "phase-gate":
+                    continue
+                matching_gates = [
+                    declared_gate
+                    for declared_gate in roadmap.get("stage_gates", [])
+                    if declared_gate.get("to_stage")
+                    == roadmap_change.get("stage")
+                    and declared_gate.get("gate")
+                    == dependency.get("gate")
+                    and declared_gate.get("after_change")
+                    == dependency_name
+                ]
+                if not matching_gates:
+                    failures.append(
+                        {
+                            "code": "archived-overlay-declared-gate-unresolved",
+                            "stage_gate_id": gate_id,
+                            "change": archived_change,
+                            "dependency": dependency_name,
+                            "message": (
+                                "archived phase-gated overlay has no matching "
+                                "canonical stage gate"
+                            ),
+                        }
+                    )
+                elif any(
+                    declared_gate["id"] not in applicable_ids
+                    for declared_gate in matching_gates
+                ):
+                    failures.append(
+                        {
+                            "code": "archived-overlay-declared-gate-not-reached",
+                            "stage_gate_id": gate_id,
+                            "change": archived_change,
+                            "dependency": dependency_name,
+                            "message": (
+                                "archived overlay crossed a stage gate that is "
+                                "not applicable to the current propose target"
+                            ),
+                        }
+                    )
+
+        cumulative_failures = _verify_cumulative_archived_sync(
+            root,
+            [
+                parsed_archives[roadmap_change["name"]]
+                for _, roadmap_change in roadmap_changes
+                if roadmap_change["name"] in parsed_archives
+            ],
+        )
+        for failure in cumulative_failures:
+            failure["stage_gate_id"] = gate_id
+        failures.extend(cumulative_failures)
+
         archive_set_sha256 = _canonical_digest(archive_records)
         if (
-            len(archive_records) != len(required_changes)
+            not required_changes.issubset(archived_by_change)
             or state.get("archive_set_sha256")
             != archive_set_sha256
         ):
@@ -2174,6 +2591,22 @@ def resolve(
             "error_type": "freshness_failure",
             "change": change_name,
             "failures": failures,
+            "warnings": source_index.get("warnings", []),
+        }
+
+    target_state_failures = (
+        []
+        if bootstrap_forward_test
+        else _target_archive_precondition(
+            root.resolve(), change_name
+        )
+    )
+    if target_state_failures:
+        return {
+            "ok": False,
+            "error_type": "target_state_precondition_failure",
+            "change": change_name,
+            "failures": target_state_failures,
             "warnings": source_index.get("warnings", []),
         }
 

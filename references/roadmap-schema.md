@@ -212,9 +212,11 @@ Scenario. Structural headings and metadata count only outside properly length-ma
 tilde Markdown fences. Leading/trailing whitespace in any requirement identity fails before
 matching.
 
-Operation identities are exclusive except for the ordered chain
-`RENAMED(old→new)` + `MODIFIED(new)`. The baseline contains `old`, the rename applies first, and
-the MODIFIED block/seed supplies the exact final body and Scenario titles for `new`.
+Operation identities are exclusive except for the adjacent ordered chain
+`RENAMED(old→new)` immediately followed by `MODIFIED(new)`. The baseline contains `old`, the rename
+applies first, and the MODIFIED block/seed supplies the exact final body and Scenario titles for
+`new`. Reverse order, separated declarations, duplicate claims, and third claims on `old` or `new`
+fail in roadmap validation, resolver preconditions, and replay closure.
 
 For preserved outline v1, there is no summary prose to invent. The source slot digest binds:
 
@@ -522,6 +524,11 @@ all validate.
 
 ## Gate-state execution receipts
 
+Before gate evaluation, every ordinary propose rejects a target that already has a canonical
+`openspec/changes/archive/YYYY-MM-DD-<target>` directory, including a first-stage target with no
+applicable gate. Only `--forward-test-bootstrap`, which is never propose-eligible, skips this real
+target-state precondition.
+
 For every applicable stage gate, pass one `--gate-state` file based on
 `assets/gate-state.template.json`; each referenced file follows
 `assets/outcome-receipt.template.json`. Also pass
@@ -535,32 +542,54 @@ The state binds:
 - source-set digest
 - stage gate, milestone, and anchor
 - digest of exact gate requirements
-- digest of the complete sorted set of required archive paths and closed-tree digests
+- digest, in canonical roadmap order, of every discovered non-target roadmap archive path and
+  closed-tree digest (required predecessors plus already archived optional overlays)
 - exactly one byte-addressed outcome receipt per required change
 
 Each outcome receipt binds roadmap/source/gate/change, the exact real
 `openspec/changes/archive/YYYY-MM-DD-<change>` path, the same complete archive-set digest, milestone,
 and one byte-addressed evidence artifact for every supplemental `stage_gate.required_evidence` ID.
 Every check names the external verifier/producer/command, UTC observation time, and a lowercase
-40- or 64-hex Git object ID. A non-Git verifier maps its own stable revision into one of those
-content-addressed forms.
+40- or 64-hex revision. The evidence artifact is the exact canonical gate envelope and carries the
+same revision. A non-Git verifier maps its own stable revision into one of those content-addressed
+forms.
 The resolver reads receipt and evidence bytes through pinned no-follow descriptors, recomputes both
 byte and canonical digests, and rejects unknown or malformed fields.
 
 The external policy maps every required evidence ID to a unique verifier ID, absolute executable,
-lowercase executable SHA-256, fixed command identity, and bounded timeout. Resolution rehashes the
-executable before and after execution and invokes it with the exact project root, evidence path,
-check/gate/milestone, evidence digest, and archive-set digest. Only exact JSON output that binds
-those values is accepted. Self-authored PASS prose is never a trust root; missing policy, untrusted
-check IDs, executable replacement, evidence drift, or verifier disagreement fails closed.
+lowercase executable SHA-256, fixed command identity, and bounded timeout. The policy argument must
+itself be explicitly absolute; a relative path such as `../external/policy.json` is rejected
+without resolution. Resolution rehashes the executable before and after execution and invokes it
+with the exact project root, evidence path, check/gate/milestone, evidence digest, archive-set
+digest, and receipt revision. Only exact JSON output that binds all those values and returns the
+same revision is accepted. Self-authored PASS prose is never a trust root; missing policy,
+untrusted check IDs, executable replacement, evidence drift, revision drift on any side, or
+verifier disagreement fails closed.
 
 Archive authority is recomputed independently: duplicate/unexpected gate states fail; active
-predecessor changes must be absent; exactly one real non-symlink dated archive must exist; archived
-delta capability/operation sets must exactly close against the roadmap; current main specs must
-reflect ADDED/MODIFIED/REMOVED/RENAMED results; and
-`openspec validate --specs --strict --json` must pass with the fixed version. Missing state, stale
-roadmap, receipt/evidence drift, verifier failure, operation drift, or main-spec drift returns
-`phase_gate_precondition_failure`. The old schema-1.0 self-attestation path is disabled.
+predecessor changes must be absent; exactly one real non-symlink dated archive must exist for each
+required change; and every other real archive belonging to the roadmap is discovered even when its
+canonical `order` is higher than the propose target. An already archived target fails. Optional
+changes without archives are skipped, but optional archives are validated and included. Every
+discovered archive independently closes its delta capability/operation set against its roadmap
+change, has no active twin, and contributes its tree digest to the complete archive-set digest.
+Every declared dependency of an archived overlay must also be archived, and a phase-gated overlay
+cannot cross a gate that is not applicable to the current target.
+
+The resolver then folds discovered deltas by canonical roadmap order and declared operation order.
+It compares the current main specs with cumulative last-touch semantics rather than comparing each
+historical block with the final file: ADDED/MODIFIED require the exact final block, REMOVED requires
+absence, known RENAMED blocks transform exactly, and unknown-baseline RENAMED requires source
+absence/target presence until a later MODIFIED supplies an exact body. Main Purpose values use the
+same placeholder predicate as roadmap/live-base validation, so long `FIXME:`/`TODO:`/`XXX:`
+directives fail. Every touched capability must retain a readable canonical UTF-8 main spec:
+REMOVED authorizes absence of its named requirement, not deletion of the whole spec or untouched
+requirements. Invalid UTF-8 in an archive delta or current main returns a structured
+change/capability/path failure. `openspec validate --specs --strict --json` must pass with the fixed
+version.
+Missing state, stale roadmap, receipt/evidence/revision drift, verifier failure, operation drift,
+dependency drift, or cumulative main-spec drift returns `phase_gate_precondition_failure`. The old
+schema-1.0 self-attestation path is disabled.
 Strict spec validation is evaluated before gate snapshots are finalized; any failure marks every
 applicable snapshot `FAIL`, so the machine result cannot report PASS while returning an overall
 gate failure.

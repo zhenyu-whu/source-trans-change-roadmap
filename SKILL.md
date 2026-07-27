@@ -237,7 +237,8 @@ For each capability impact:
   retire impacts contain only REMOVED and no seeds.
 - Reject any cross-operation requirement identity collision: consumed bases and produced targets
   are exclusive, rename sources/targets are unique, and a rename cannot keep the same name. The
-  one intentional chain is `RENAMED(old→new)` followed by `MODIFIED(new)`, applied in that order.
+  one intentional chain is adjacent `RENAMED(old→new)` followed immediately by `MODIFIED(new)`,
+  applied in that order; reverse, separated, duplicate, or third claims on either identity fail.
 - Preserve compact `requirement_summaries` from native outlines, then map every full operation
   exactly once with `requirement_refinements`. An `exact` source has one operation; `split` has at
   least two; `source-correction` requires direct Must Read evidence and a QA disposition.
@@ -262,7 +263,8 @@ When a later stage is present, derive schema-1.2 gate state from
 `assets/outcome-receipt.template.json`. Copy `assets/gate-trust-policy.template.json` to a
 deliberately selected path outside the project root, pin each absolute verifier executable by
 SHA-256, and place its byte-addressed evidence artifacts inside the project. Replace every
-placeholder; receipts are current project state, not roadmap-generation claims.
+placeholder; pass the policy by an explicitly absolute path. Receipts are current project state,
+not roadmap-generation claims.
 
 ### 6. Build artifact source contracts
 
@@ -353,13 +355,25 @@ python3 scripts/resolve_packet.py \
 ```
 
 Stop on any non-zero exit. The resolver replays original discovery and rejects added/deleted
-Markdown members before resolving excerpts. For a stage-gated change, it rejects duplicate or
+Markdown members before resolving excerpts. Every ordinary propose, including a first-stage
+change, rejects a target that already has a canonical dated archive; only the explicitly
+non-propose forward-test bootstrap mode skips that real target-state check. For a stage-gated
+change, it rejects duplicate or
 unexpected gate states and proves the complete predecessor milestone from authoritative state:
 each requirement gate is exactly `archived`, the active change is absent, exactly one real dated
-archive exists, archived deltas match roadmap operations, current main specs reflect those
-operations, strict spec validation passes, every receipt binds the recomputed complete archive-set
-digest, and each supplemental check is rerun by the exact externally pinned verifier against its
-byte-bound evidence artifact. A missing trust policy fails closed. Self-attestation and
+archive exists, and archived deltas match roadmap operations. It discovers every real archived
+roadmap change other than the propose target—including independent overlays whose canonical order
+is higher than the target—and requires each archived overlay's declared dependencies to be
+archived. It folds all discovered deltas in canonical roadmap
+and operation order, compares only the cumulative last-touch state with current main specs, rejects
+missing touched capability specs and placeholder Purpose directives, and includes every discovered
+archive tree in the complete archive-set digest. A REMOVED operation makes its requirement absent;
+it does not silently authorize deletion of the entire capability spec or untouched requirements.
+Invalid UTF-8 in archived deltas or current main specs is a structured failure. Strict spec
+validation must pass. Every receipt binds that complete digest, and
+each supplemental check is rerun by the exact externally pinned verifier against the canonical
+evidence envelope and exact 40/64-hex revision bound by receipt, evidence, verifier CLI input, and
+verifier JSON output. A missing or relative trust-policy path fails closed. Self-attestation and
 `strict-validation` as a supplemental evidence kind are rejected. Missing, stale, incomplete, or
 drifted gate state blocks propose.
 Re-index/replan rather than searching for similar prose.

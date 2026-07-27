@@ -39,7 +39,8 @@ Resolve source freshness and live main specs first. Any mismatch stops propose.
   tilde fences; Reason/Migration each occur exactly once before the first Scenario
 - Rename migration: `<required migration constraint for RENAMED>`
 - Identity gate: no base/target identity is claimed by two operations; rename from/to differ;
-  the one legal chain is `RENAMED(old→new)` followed by `MODIFIED(new)`
+  the one legal shared-identity chain is adjacent `RENAMED(old→new)` immediately followed by
+  `MODIFIED(new)`
 - Expected base: `<present|absent>` at `<spec-path>`
 - Live operation handoff: include the current full requirement block and Scenario names for
   MODIFIED/RENAMED, plus exact expected post-state

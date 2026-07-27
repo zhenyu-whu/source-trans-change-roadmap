@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -44,6 +45,7 @@ from resolve_packet import (
     _resolve_main_specs,
     _safe_directory_digest,
     _source_markdown,
+    _verify_cumulative_archived_sync,
     as_markdown,
     resolve,
 )
@@ -1088,20 +1090,332 @@ Historical reference: `docs/old-source.md`.
         self._refresh_selection(roadmap)
         return change_name
 
+    def _append_modified_overlay(
+        self,
+        roadmap,
+        *,
+        name,
+        order,
+        stage,
+        depends_on,
+        behavior,
+    ):
+        change = copy.deepcopy(roadmap["changes"][0])
+        change.update(
+            {
+                "name": name,
+                "order": order,
+                "title": "Refine example behavior",
+                "intent": "Refine the source-backed example behavior.",
+                "stage": stage,
+                "forward_test_roles": [],
+                "depends_on": copy.deepcopy(depends_on),
+            }
+        )
+        impact = change["capability_impacts"][0]
+        impact["capability_effect"] = "evolve"
+        impact["expected_base"]["state"] = "present"
+        impact["requirement_ops"] = [
+            {"op": "MODIFIED", "requirement": "Expose the example"}
+        ]
+        seed = change["artifact_brief"]["specs"][0][
+            "requirement_seeds"
+        ][0]
+        seed["behavior"] = behavior
+        roadmap["changes"].append(change)
+        roadmap["enablers"][0]["supports_changes"].append(name)
+        return name
+
+    def _add_required_modified_predecessor(self, roadmap):
+        target = self._add_p1_change(roadmap)
+        overlay = self._append_modified_overlay(
+            roadmap,
+            name="refine-example-behavior",
+            order=2,
+            stage="p0",
+            depends_on=[
+                {
+                    "change": "add-example-behavior",
+                    "type": "behavior-baseline",
+                    "gate": "archived",
+                    "rationale": "Refinement starts from the archived behavior baseline.",
+                }
+            ],
+            behavior=(
+                "The system SHALL expose the refined version-two example "
+                "behavior to authorized clients."
+            ),
+        )
+        target_change = next(
+            item for item in roadmap["changes"] if item["name"] == target
+        )
+        target_change["order"] = 3
+        target_change["depends_on"][0]["change"] = overlay
+        roadmap["milestones"][0]["changes"].append(overlay)
+        gate = roadmap["stage_gates"][0]
+        gate["after_change"] = overlay
+        gate["requirements"].append(
+            {"change": overlay, "gate": "archived"}
+        )
+        self._refresh_selection(roadmap)
+        return target, overlay
+
+    def _add_required_removed_predecessor(self, roadmap):
+        target = self._add_p1_change(roadmap)
+        base = next(
+            item
+            for item in roadmap["changes"]
+            if item["name"] == "add-example-behavior"
+        )
+        base_impact = base["capability_impacts"][0]
+        base_impact["requirement_ops"].append(
+            {
+                "op": "ADDED",
+                "requirement": "Retain the unaffected example",
+            }
+        )
+        retained_seed = copy.deepcopy(
+            base["artifact_brief"]["specs"][0][
+                "requirement_seeds"
+            ][0]
+        )
+        retained_seed.update(
+            {
+                "name": "Retain the unaffected example",
+                "behavior": (
+                    "The system SHALL retain the unaffected example "
+                    "behavior after the legacy behavior is removed."
+                ),
+                "scenario_obligations": [
+                    "The unaffected example remains available"
+                ],
+            }
+        )
+        base["artifact_brief"]["specs"][0][
+            "requirement_seeds"
+        ].append(retained_seed)
+
+        overlay = "remove-legacy-example"
+        removal = copy.deepcopy(base)
+        removal.update(
+            {
+                "name": overlay,
+                "order": 2,
+                "title": "Remove legacy example",
+                "intent": "Remove only the superseded example behavior.",
+                "stage": "p0",
+                "forward_test_roles": [],
+                "depends_on": [
+                    {
+                        "change": "add-example-behavior",
+                        "type": "behavior-baseline",
+                        "gate": "archived",
+                        "rationale": "Removal starts from the archived behavior baseline.",
+                    }
+                ],
+            }
+        )
+        removal_impact = removal["capability_impacts"][0]
+        removal_impact["capability_effect"] = "evolve"
+        removal_impact["expected_base"]["state"] = "present"
+        removal_impact["requirement_ops"] = [
+            {
+                "op": "REMOVED",
+                "requirement": "Expose the example",
+                "reason": "The legacy example behavior is superseded.",
+                "migration": "Clients use the retained unaffected example.",
+            }
+        ]
+        removal["artifact_brief"]["specs"][0][
+            "requirement_seeds"
+        ] = []
+        roadmap["changes"].append(removal)
+        roadmap["enablers"][0]["supports_changes"].append(overlay)
+        roadmap["milestones"][0]["changes"].append(overlay)
+        target_change = next(
+            item for item in roadmap["changes"] if item["name"] == target
+        )
+        target_change["order"] = 3
+        target_change["depends_on"][0]["change"] = overlay
+        gate = roadmap["stage_gates"][0]
+        gate["after_change"] = overlay
+        gate["requirements"].append(
+            {"change": overlay, "gate": "archived"}
+        )
+        self._refresh_selection(roadmap)
+        return target, overlay
+
+    def _add_independent_high_order_overlay(self, roadmap):
+        anchor_name = "add-gate-anchor"
+        anchor_capability = "gate-anchor"
+        anchor = copy.deepcopy(roadmap["changes"][0])
+        anchor.update(
+            {
+                "name": anchor_name,
+                "order": 2,
+                "title": "Add gate anchor",
+                "intent": "Deliver an independent P0 gate anchor.",
+                "stage": "p0",
+                "forward_test_roles": [],
+                "depends_on": [],
+            }
+        )
+        anchor_impact = anchor["capability_impacts"][0]
+        anchor_impact["capability"] = anchor_capability
+        anchor_impact["requirement_ops"][0][
+            "requirement"
+        ] = "Reach the gate anchor"
+        anchor_impact["expected_base"][
+            "spec_path"
+        ] = "openspec/specs/{}/spec.md".format(anchor_capability)
+        anchor_spec = anchor["artifact_brief"]["specs"][0]
+        anchor_spec["capability"] = anchor_capability
+        anchor_spec["requirement_seeds"][0][
+            "name"
+        ] = "Reach the gate anchor"
+        roadmap["changes"].append(anchor)
+        roadmap["capabilities"].append(
+            {
+                **copy.deepcopy(roadmap["capabilities"][0]),
+                "id": anchor_capability,
+                "title": "Gate anchor",
+                "purpose": (
+                    "Expose the independent P0 completion anchor used by "
+                    "the stage outcome gate."
+                ),
+                "introduced_by": anchor_name,
+            }
+        )
+        roadmap["enablers"][0]["supports_changes"].append(anchor_name)
+        roadmap["milestones"][0]["changes"].append(anchor_name)
+        for assignment in roadmap["coverage"]["assignments"]:
+            if assignment["classification"] == "required":
+                assignment["capabilities"].append(anchor_capability)
+
+        target = self._add_p1_change(roadmap)
+        target_change = next(
+            item for item in roadmap["changes"] if item["name"] == target
+        )
+        target_change["order"] = 3
+        target_change["depends_on"][0]["change"] = anchor_name
+        gate = roadmap["stage_gates"][0]
+        gate["after_change"] = anchor_name
+        gate["requirements"].append(
+            {"change": anchor_name, "gate": "archived"}
+        )
+        overlay = self._append_modified_overlay(
+            roadmap,
+            name="organize-example-flows",
+            order=4,
+            stage="p1",
+            depends_on=[
+                {
+                    "change": anchor_name,
+                    "type": "phase-gate",
+                    "gate": "outcome-verified",
+                    "rationale": "P1 starts only after the P0 outcome gate.",
+                },
+                {
+                    "change": "add-example-behavior",
+                    "type": "behavior-baseline",
+                    "gate": "archived",
+                    "rationale": "Flow organization refines the archived example behavior.",
+                },
+            ],
+            behavior=(
+                "The system SHALL expose the organized version-two example "
+                "flow to authorized clients."
+            ),
+        )
+        next(
+            milestone
+            for milestone in roadmap["milestones"]
+            if milestone["stage"] == "p1"
+        )["changes"].append(overlay)
+        self._refresh_selection(roadmap)
+        return target, anchor_name, overlay
+
+    def _main_spec_content(
+        self, roadmap, capability, requirement_raw
+    ):
+        purpose = next(
+            item["purpose"]
+            for item in roadmap["capabilities"]
+            if item["id"] == capability
+        )
+        return (
+            "# {} Specification\n\n"
+            "## Purpose\n\n{}\n\n"
+            "## Requirements\n\n{}".format(
+                capability, purpose, requirement_raw
+            )
+        )
+
+    def _seed_requirement_raw(
+        self,
+        roadmap,
+        change_name,
+        capability,
+        requirement_name=None,
+    ):
+        change = next(
+            item
+            for item in roadmap["changes"]
+            if item["name"] == change_name
+        )
+        seed = next(
+            seed
+            for spec in change["artifact_brief"]["specs"]
+            if spec["capability"] == capability
+            for seed in spec["requirement_seeds"]
+            if requirement_name is None
+            or seed["name"] == requirement_name
+        )
+        scenarios = "\n\n".join(
+            "#### Scenario: {}\n\n"
+            "- **WHEN** the scenario is exercised\n"
+            "- **THEN** the normative behavior is observed".format(
+                obligation
+            )
+            for obligation in seed["scenario_obligations"]
+        )
+        return (
+            "### Requirement: {}\n\n{}\n\n{}\n".format(
+                seed["name"], seed["behavior"], scenarios
+            )
+        )
+
     def _make_gate_state(
         self,
         roadmap,
         outcome_evidence="The archived P0 behavior was exercised end to end.",
         revision="a" * 40,
+        archive_changes=None,
+        main_spec_overrides=None,
     ):
         gate = roadmap["stage_gates"][0]
         (self.root / "openspec").mkdir(exist_ok=True)
         (self.root / "openspec" / "config.yaml").write_text(
             "schema: spec-driven\n", encoding="utf-8"
         )
+        required_change_names = [
+            requirement["change"]
+            for requirement in gate["requirements"]
+        ]
+        archive_change_names = (
+            list(archive_changes)
+            if archive_changes is not None
+            else required_change_names
+        )
+        roadmap_change_order = [
+            item["name"]
+            for item in sorted(
+                roadmap["changes"], key=lambda item: item["order"]
+            )
+            if item["name"] in archive_change_names
+        ]
         archived_directories = {}
-        for requirement in gate["requirements"]:
-            archived_change = requirement["change"]
+        for archived_change in roadmap_change_order:
             archive_relative = (
                 "openspec/changes/archive/2026-07-27-{}".format(
                     archived_change
@@ -1113,36 +1427,148 @@ Historical reference: `docs/old-source.md`.
                 archive_relative,
                 archive_directory,
             )
-            forward = next(
-                entry
-                for entry in roadmap["selection_evidence"][
-                    "forward_tests"
-                ]
-                if entry["phase"] == "revised-expansion"
-                and entry["change"] == archived_change
-            )
-            for artifact in forward["artifacts"]:
-                prefix = "openspec/changes/{}/".format(
-                    archived_change
-                )
-                if not artifact["path"].startswith(prefix):
-                    continue
-                target = archive_directory / artifact["path"][len(prefix) :]
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(artifact["content"], encoding="utf-8")
             change = next(
                 item
                 for item in roadmap["changes"]
                 if item["name"] == archived_change
             )
+            forward = next(
+                (
+                    entry
+                    for entry in roadmap["selection_evidence"][
+                        "forward_tests"
+                    ]
+                    if entry["phase"] == "revised-expansion"
+                    and entry["change"] == archived_change
+                ),
+                None,
+            )
+            if forward is not None:
+                for artifact in forward["artifacts"]:
+                    prefix = "openspec/changes/{}/".format(
+                        archived_change
+                    )
+                    if not artifact["path"].startswith(prefix):
+                        continue
+                    target = archive_directory / artifact["path"][
+                        len(prefix) :
+                    ]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(
+                        artifact["content"], encoding="utf-8"
+                    )
+            else:
+                (archive_directory / ".openspec.yaml").write_text(
+                    "schema: spec-driven\n", encoding="utf-8"
+                )
+                for filename, content in (
+                    (
+                        "proposal.md",
+                        "# Proposal\n\nDeliver {}.\n".format(
+                            archived_change
+                        ),
+                    ),
+                    (
+                        "design.md",
+                        "# Design\n\nUse the source-backed contract.\n",
+                    ),
+                    (
+                        "tasks.md",
+                        "# Tasks\n\n- [x] Implement and verify.\n",
+                    ),
+                ):
+                    (archive_directory / filename).write_text(
+                        content, encoding="utf-8"
+                    )
+                seeds_by_capability = {
+                    spec["capability"]: {
+                        seed["name"]: seed
+                        for seed in spec["requirement_seeds"]
+                    }
+                    for spec in change["artifact_brief"]["specs"]
+                }
+                for impact in change["capability_impacts"]:
+                    sections = {
+                        operation: []
+                        for operation in (
+                            "ADDED",
+                            "MODIFIED",
+                            "REMOVED",
+                            "RENAMED",
+                        )
+                    }
+                    for operation in impact["requirement_ops"]:
+                        operation_name = operation["op"]
+                        if operation_name in {"ADDED", "MODIFIED"}:
+                            requirement = operation["requirement"]
+                            seed = seeds_by_capability[
+                                impact["capability"]
+                            ][requirement]
+                            scenarios = "\n\n".join(
+                                "#### Scenario: {}\n\n"
+                                "- **WHEN** the scenario is exercised\n"
+                                "- **THEN** the normative behavior is observed".format(
+                                    obligation
+                                )
+                                for obligation in seed[
+                                    "scenario_obligations"
+                                ]
+                            )
+                            sections[operation_name].append(
+                                "### Requirement: {}\n\n{}\n\n{}".format(
+                                    requirement,
+                                    seed["behavior"],
+                                    scenarios,
+                                )
+                            )
+                        elif operation_name == "REMOVED":
+                            sections["REMOVED"].append(
+                                "### Requirement: {}\n\n"
+                                "**Reason**: {}\n\n"
+                                "**Migration**: {}".format(
+                                    operation["requirement"],
+                                    operation["reason"],
+                                    operation["migration"],
+                                )
+                            )
+                        else:
+                            sections["RENAMED"].append(
+                                "- FROM: `### Requirement: {}`\n"
+                                "- TO: `### Requirement: {}`".format(
+                                    operation["from"], operation["to"]
+                                )
+                            )
+                    delta = "\n\n".join(
+                        "## {} Requirements\n\n{}".format(
+                            operation_name,
+                            "\n\n".join(sections[operation_name]),
+                        )
+                        for operation_name in (
+                            "ADDED",
+                            "MODIFIED",
+                            "REMOVED",
+                            "RENAMED",
+                        )
+                        if sections[operation_name]
+                    ) + "\n"
+                    delta_path = (
+                        archive_directory
+                        / "specs"
+                        / impact["capability"]
+                        / "spec.md"
+                    )
+                    delta_path.parent.mkdir(parents=True, exist_ok=True)
+                    delta_path.write_text(delta, encoding="utf-8")
             for impact in change["capability_impacts"]:
                 capability = impact["capability"]
+                if main_spec_overrides is not None:
+                    continue
                 delta = next(
                     artifact["content"]
-                    for artifact in forward["artifacts"]
-                    if artifact["kind"] == "delta-spec"
+                    for artifact in (forward or {}).get("artifacts", [])
+                    if artifact.get("kind") == "delta-spec"
                     and "/specs/{}/spec.md".format(capability)
-                    in artifact["path"]
+                    in artifact.get("path", "")
                 )
                 purpose = next(
                     item["purpose"]
@@ -1167,8 +1593,19 @@ Historical reference: `docs/old-source.md`.
                     ),
                     encoding="utf-8",
                 )
+        if main_spec_overrides is not None:
+            for capability, content in main_spec_overrides.items():
+                main = (
+                    self.root
+                    / "openspec"
+                    / "specs"
+                    / capability
+                    / "spec.md"
+                )
+                main.parent.mkdir(parents=True, exist_ok=True)
+                main.write_text(content, encoding="utf-8")
         archive_records = []
-        for archived_change in sorted(archived_directories):
+        for archived_change in roadmap_change_order:
             archive_relative, archive_directory = archived_directories[
                 archived_change
             ]
@@ -1202,6 +1639,7 @@ parser.add_argument("--gate", required=True)
 parser.add_argument("--milestone", required=True)
 parser.add_argument("--archive-set-sha256", required=True)
 parser.add_argument("--evidence-sha256", required=True)
+parser.add_argument("--revision", required=True)
 args = parser.parse_args()
 raw = open(args.evidence, "rb").read()
 try:
@@ -1225,6 +1663,7 @@ valid = (
     and evidence.get("archive_set_sha256") == args.archive_set_sha256
     and evidence.get("producer") == verifier_id
     and evidence.get("command") == "verify-gate-outcome-v1"
+    and evidence.get("commit") == args.revision
     and isinstance(evidence.get("outcome"), str)
     and len(evidence.get("outcome", "").strip()) >= 20
     and hashlib.sha256(raw).hexdigest() == args.evidence_sha256
@@ -1238,6 +1677,7 @@ print(json.dumps({
     "subject": args.milestone,
     "evidence_sha256": args.evidence_sha256,
     "archive_set_sha256": args.archive_set_sha256,
+    "revision": args.revision,
 }, sort_keys=True))
 """,
             encoding="utf-8",
@@ -1265,7 +1705,7 @@ print(json.dumps({
         )
 
         archive_refs = []
-        for archived_change in sorted(archived_directories):
+        for archived_change in required_change_names:
             archive_relative, _ = archived_directories[archived_change]
             checks = []
             for check_id in gate["required_evidence"]:
@@ -1363,6 +1803,38 @@ print(json.dumps({
         receipt_path = self.root / reference["path"]
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         mutate(receipt)
+        receipt["receipt_sha256"] = _outcome_receipt_digest(receipt)
+        receipt_bytes = (
+            json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        receipt_path.write_bytes(receipt_bytes)
+        reference["sha256"] = hashlib.sha256(receipt_bytes).hexdigest()
+        rewritten["gate_state_sha256"] = _gate_state_digest(rewritten)
+        return rewritten
+
+    def _rewrite_first_gate_evidence(
+        self, state, *, mutate_evidence=None, mutate_check=None
+    ):
+        rewritten = copy.deepcopy(state)
+        reference = rewritten["outcome_receipts"][0]
+        receipt_path = self.root / reference["path"]
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        check = receipt["checks"][0]
+        evidence_path = self.root / check["evidence_path"]
+        evidence = json.loads(
+            evidence_path.read_text(encoding="utf-8")
+        )
+        if mutate_evidence is not None:
+            mutate_evidence(evidence)
+        evidence_bytes = (
+            json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        evidence_path.write_bytes(evidence_bytes)
+        check["evidence_sha256"] = hashlib.sha256(
+            evidence_bytes
+        ).hexdigest()
+        if mutate_check is not None:
+            mutate_check(check)
         receipt["receipt_sha256"] = _outcome_receipt_digest(receipt)
         receipt_bytes = (
             json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
@@ -2568,6 +3040,52 @@ print(json.dumps({
                 ["Renamed example"],
                 "requirement-operation-identity-collision",
             ),
+            (
+                "reverse-rename-modify",
+                [
+                    {
+                        "op": "MODIFIED",
+                        "requirement": "Renamed example",
+                    },
+                    rename("Expose the example", "Renamed example"),
+                ],
+                ["Renamed example"],
+                "requirement-rename-modify-order",
+            ),
+            (
+                "separated-rename-modify",
+                [
+                    rename("Expose the example", "Renamed example"),
+                    {
+                        "op": "ADDED",
+                        "requirement": "Independent example",
+                    },
+                    {
+                        "op": "MODIFIED",
+                        "requirement": "Renamed example",
+                    },
+                ],
+                ["Renamed example", "Independent example"],
+                "requirement-rename-modify-order",
+            ),
+            (
+                "third-claim-after-rename-modify",
+                [
+                    rename("Expose the example", "Renamed example"),
+                    {
+                        "op": "MODIFIED",
+                        "requirement": "Renamed example",
+                    },
+                    {
+                        "op": "REMOVED",
+                        "requirement": "Renamed example",
+                        "reason": "The chained identity is retired.",
+                        "migration": "Clients stop using the chained identity.",
+                    },
+                ],
+                ["Renamed example"],
+                "requirement-operation-identity-collision",
+            ),
         ]
         for label, operations, seed_names, expected_code in cases:
             with self.subTest(label=label):
@@ -2619,6 +3137,26 @@ print(json.dumps({
         self.assertIn(
             "requirement-operation-identity-collision",
             {failure["code"] for failure in failures},
+        )
+
+        reverse = copy.deepcopy(invalid)
+        reverse["changes"][0]["capability_impacts"][0][
+            "requirement_ops"
+        ] = [
+            {"op": "MODIFIED", "requirement": "Renamed example"},
+            {
+                "op": "RENAMED",
+                "from": "Expose the example",
+                "to": "Renamed example",
+                "migration_constraint": "Preserve compatibility while renaming.",
+            },
+        ]
+        _, reverse_failures = _resolve_main_specs(
+            self.root, reverse, reverse["changes"][0]
+        )
+        self.assertIn(
+            "requirement-rename-modify-order",
+            {failure["code"] for failure in reverse_failures},
         )
 
     def test_rename_requires_migration_and_target_seed(self) -> None:
@@ -2706,6 +3244,45 @@ print(json.dumps({
         self.assertIn(
             "Ordered chain: `RENAMED(Legacy example→Expose the example)`",
             as_markdown(payload),
+        )
+
+    def test_forward_replay_contract_rejects_reverse_rename_modify(
+        self,
+    ) -> None:
+        impact = {
+            "capability": "example-behavior",
+            "capability_effect": "evolve",
+            "requirement_ops": [
+                {
+                    "op": "MODIFIED",
+                    "requirement": "Renamed example",
+                },
+                {
+                    "op": "RENAMED",
+                    "from": "Legacy example",
+                    "to": "Renamed example",
+                    "migration_constraint": "Preserve compatibility while renaming.",
+                },
+            ],
+        }
+        delta = (
+            "## MODIFIED Requirements\n\n"
+            "### Requirement: Renamed example\n\n"
+            "The system SHALL expose the renamed example.\n\n"
+            "#### Scenario: Renamed behavior succeeds\n\n"
+            "- **WHEN** the renamed behavior is requested\n"
+            "- **THEN** it succeeds\n\n"
+            "## RENAMED Requirements\n\n"
+            "- FROM: `### Requirement: Legacy example`\n"
+            "- TO: `### Requirement: Renamed example`\n"
+        )
+        issues = self._forward_delta_contract_issues(
+            "revised-expansion", impact, impact, delta
+        )
+        self.assertIn(
+            "forward-test-requirement-operation-conflict",
+            {issue["code"] for issue in issues},
+            issues,
         )
 
     def test_retire_allows_only_removed_ops_and_no_seeds(self) -> None:
@@ -3586,6 +4163,694 @@ print(json.dumps({
         )
         self.assertTrue(result["ok"], result)
 
+    def test_gate_archive_sync_uses_cumulative_last_touch_state(self) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target, overlay = self._add_required_modified_predecessor(
+            gated
+        )
+        capability = "example-behavior"
+        version_two = self._seed_requirement_raw(
+            gated, overlay, capability
+        )
+        main_specs = {
+            capability: self._main_spec_content(
+                gated, capability, version_two
+            )
+        }
+        complete = self._make_gate_state(
+            gated, main_spec_overrides=main_specs
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertTrue(result["ok"], result)
+
+        main_path = (
+            self.root
+            / "openspec"
+            / "specs"
+            / capability
+            / "spec.md"
+        )
+        version_one = self._seed_requirement_raw(
+            gated, "add-example-behavior", capability
+        )
+        main_path.write_text(
+            self._main_spec_content(
+                gated, capability, version_one
+            ),
+            encoding="utf-8",
+        )
+        stale = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "cumulative-archive-requirement-drift",
+            {failure["code"] for failure in stale["failures"]},
+            stale,
+        )
+
+        main_path.write_text(
+            self._main_spec_content(
+                gated,
+                capability,
+                version_two.replace(
+                    "authorized clients", "manually drifted clients"
+                ),
+            ),
+            encoding="utf-8",
+        )
+        drifted = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "cumulative-archive-requirement-drift",
+            {failure["code"] for failure in drifted["failures"]},
+            drifted,
+        )
+
+        main_path.write_text(main_specs[capability], encoding="utf-8")
+        missing_archive = (
+            self.root
+            / "openspec"
+            / "changes"
+            / "archive"
+            / "2026-07-27-{}".format(overlay)
+        )
+        shutil.rmtree(missing_archive)
+        missing = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "archive-directory-closure",
+            {failure["code"] for failure in missing["failures"]},
+            missing,
+        )
+
+    def test_gate_removed_overlay_retains_untouched_main_spec(self) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target, _ = self._add_required_removed_predecessor(gated)
+        retained = self._seed_requirement_raw(
+            gated,
+            "add-example-behavior",
+            "example-behavior",
+            "Retain the unaffected example",
+        )
+        main_specs = {
+            "example-behavior": self._main_spec_content(
+                gated, "example-behavior", retained
+            )
+        }
+        complete = self._make_gate_state(
+            gated, main_spec_overrides=main_specs
+        )
+        passed = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertTrue(passed["ok"], passed)
+
+        (
+            self.root
+            / "openspec"
+            / "specs"
+            / "example-behavior"
+            / "spec.md"
+        ).unlink()
+        missing_main = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "synced-main-spec-unreadable",
+            {
+                failure["code"]
+                for failure in missing_main["failures"]
+            },
+            missing_main,
+        )
+
+    def test_cumulative_rename_branches_close_exactly(self) -> None:
+        capability = "rename-probe"
+        old_name = "Legacy behavior"
+        new_name = "Renamed behavior"
+        purpose = (
+            "Preserve a substantive capability purpose while cumulative "
+            "rename semantics are verified."
+        )
+
+        def requirement(name, behavior):
+            return (
+                "### Requirement: {}\n\n{}\n\n"
+                "#### Scenario: Behavior succeeds\n\n"
+                "- **WHEN** the behavior is requested\n"
+                "- **THEN** it succeeds\n".format(name, behavior)
+            )
+
+        def parsed(delta):
+            result = parse_delta_spec(delta)
+            self.assertFalse(result["errors"], result)
+            return {capability: result}
+
+        def change(name, operations):
+            return {
+                "name": name,
+                "capability_impacts": [
+                    {
+                        "capability": capability,
+                        "requirement_ops": operations,
+                    }
+                ],
+            }
+
+        def write_main(raw):
+            path = (
+                self.root
+                / "openspec"
+                / "specs"
+                / capability
+                / "spec.md"
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                "# Rename Probe Specification\n\n"
+                "## Purpose\n\n{}\n\n"
+                "## Requirements\n\n{}".format(purpose, raw),
+                encoding="utf-8",
+            )
+            return path
+
+        version_one_old = requirement(
+            old_name,
+            "The system SHALL preserve the version-one behavior.",
+        )
+        version_one_new = requirement(
+            new_name,
+            "The system SHALL preserve the version-one behavior.",
+        )
+        version_two_new = requirement(
+            new_name,
+            "The system SHALL preserve the exact version-two behavior.",
+        )
+        added = change(
+            "add-legacy",
+            [{"op": "ADDED", "requirement": old_name}],
+        )
+        renamed = change(
+            "rename-legacy",
+            [
+                {
+                    "op": "RENAMED",
+                    "from": old_name,
+                    "to": new_name,
+                }
+            ],
+        )
+        added_delta = parsed(
+            "## ADDED Requirements\n\n{}".format(version_one_old)
+        )
+        renamed_delta = parsed(
+            "## RENAMED Requirements\n\n"
+            "- FROM: `### Requirement: {}`\n"
+            "- TO: `### Requirement: {}`\n".format(
+                old_name, new_name
+            )
+        )
+
+        main_path = write_main(version_one_new)
+        known = _verify_cumulative_archived_sync(
+            self.root,
+            [(added, added_delta), (renamed, renamed_delta)],
+        )
+        self.assertEqual(known, [])
+        main_path.write_text(
+            main_path.read_text(encoding="utf-8").replace(
+                "version-one behavior", "drifted behavior"
+            ),
+            encoding="utf-8",
+        )
+        known_drift = _verify_cumulative_archived_sync(
+            self.root,
+            [(added, added_delta), (renamed, renamed_delta)],
+        )
+        self.assertIn(
+            "cumulative-archive-requirement-drift",
+            {failure["code"] for failure in known_drift},
+            known_drift,
+        )
+
+        write_main(version_one_new)
+        unknown = _verify_cumulative_archived_sync(
+            self.root, [(renamed, renamed_delta)]
+        )
+        self.assertEqual(unknown, [])
+        write_main(version_one_old + "\n" + version_one_new)
+        unknown_source_present = _verify_cumulative_archived_sync(
+            self.root, [(renamed, renamed_delta)]
+        )
+        self.assertIn(
+            "cumulative-archive-requirement-still-present",
+            {
+                failure["code"]
+                for failure in unknown_source_present
+            },
+            unknown_source_present,
+        )
+        write_main(version_one_old)
+        unknown_target_missing = _verify_cumulative_archived_sync(
+            self.root, [(renamed, renamed_delta)]
+        )
+        self.assertIn(
+            "cumulative-archive-renamed-target-missing",
+            {
+                failure["code"]
+                for failure in unknown_target_missing
+            },
+            unknown_target_missing,
+        )
+
+        rename_modified = change(
+            "rename-and-modify",
+            [
+                {
+                    "op": "RENAMED",
+                    "from": old_name,
+                    "to": new_name,
+                },
+                {"op": "MODIFIED", "requirement": new_name},
+            ],
+        )
+        rename_modified_delta = parsed(
+            "## MODIFIED Requirements\n\n{}"
+            "\n## RENAMED Requirements\n\n"
+            "- FROM: `### Requirement: {}`\n"
+            "- TO: `### Requirement: {}`\n".format(
+                version_two_new, old_name, new_name
+            )
+        )
+        write_main(version_two_new)
+        converged = _verify_cumulative_archived_sync(
+            self.root,
+            [
+                (added, added_delta),
+                (rename_modified, rename_modified_delta),
+            ],
+        )
+        self.assertEqual(converged, [])
+        write_main(version_one_new)
+        not_converged = _verify_cumulative_archived_sync(
+            self.root,
+            [
+                (added, added_delta),
+                (rename_modified, rename_modified_delta),
+            ],
+        )
+        self.assertIn(
+            "cumulative-archive-requirement-drift",
+            {failure["code"] for failure in not_converged},
+            not_converged,
+        )
+
+    def test_gate_includes_independent_archived_overlay_after_target_order(
+        self,
+    ) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target, anchor, overlay = (
+            self._add_independent_high_order_overlay(gated)
+        )
+        self.assertGreater(
+            next(
+                item["order"]
+                for item in gated["changes"]
+                if item["name"] == overlay
+            ),
+            next(
+                item["order"]
+                for item in gated["changes"]
+                if item["name"] == target
+            ),
+        )
+        example_raw = self._seed_requirement_raw(
+            gated, overlay, "example-behavior"
+        )
+        anchor_raw = self._seed_requirement_raw(
+            gated, anchor, "gate-anchor"
+        )
+        complete = self._make_gate_state(
+            gated,
+            archive_changes=[
+                "add-example-behavior",
+                anchor,
+                overlay,
+            ],
+            main_spec_overrides={
+                "example-behavior": self._main_spec_content(
+                    gated, "example-behavior", example_raw
+                ),
+                "gate-anchor": self._main_spec_content(
+                    gated, "gate-anchor", anchor_raw
+                ),
+            },
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertTrue(result["ok"], result)
+        receipt = json.loads(
+            (
+                self.root
+                / complete["outcome_receipts"][0]["path"]
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            receipt["archive_set_sha256"],
+            complete["archive_set_sha256"],
+        )
+
+        shutil.rmtree(
+            self.root
+            / "openspec"
+            / "changes"
+            / "archive"
+            / "2026-07-27-add-example-behavior"
+        )
+        unmet = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "archived-overlay-dependency-unmet",
+            {failure["code"] for failure in unmet["failures"]},
+            unmet,
+        )
+
+    def test_gate_rejects_already_archived_propose_target(self) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target = self._add_p1_change(gated)
+        complete = self._make_gate_state(gated)
+        (
+            self.root
+            / "openspec"
+            / "changes"
+            / "archive"
+            / "2026-07-27-{}".format(target)
+        ).mkdir(parents=True)
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "target-change-already-archived",
+            {failure["code"] for failure in result["failures"]},
+            result,
+        )
+
+    def test_first_stage_ordinary_propose_rejects_archived_target(
+        self,
+    ) -> None:
+        target = "add-example-behavior"
+        (
+            self.root
+            / "openspec"
+            / "changes"
+            / "archive"
+            / "2026-07-27-{}".format(target)
+        ).mkdir(parents=True)
+        ordinary = resolve(
+            self.root, self.roadmap, self.index, target
+        )
+        self.assertFalse(ordinary["ok"], ordinary)
+        self.assertEqual(
+            ordinary["error_type"],
+            "target_state_precondition_failure",
+        )
+        self.assertIn(
+            "target-change-already-archived",
+            {failure["code"] for failure in ordinary["failures"]},
+            ordinary,
+        )
+
+        bootstrap = resolve(
+            self.root,
+            self.roadmap,
+            self.index,
+            target,
+            bootstrap_forward_test=True,
+        )
+        self.assertTrue(bootstrap["ok"], bootstrap)
+        self.assertEqual(
+            bootstrap["kind"], "forward-test-bootstrap-workspace"
+        )
+
+    def test_gate_revision_is_bound_across_receipt_evidence_and_verifier(
+        self,
+    ) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target = self._add_p1_change(gated)
+
+        evidence_drift = self._make_gate_state(gated)
+        evidence_drift = self._rewrite_first_gate_evidence(
+            evidence_drift,
+            mutate_evidence=lambda evidence: evidence.__setitem__(
+                "commit", "b" * 40
+            ),
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [evidence_drift],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertTrue(
+            any(
+                failure["code"] == "gate-receipt-check-failed"
+                and "receipt revision" in failure["message"]
+                for failure in result["failures"]
+            ),
+            result,
+        )
+
+        receipt_drift = self._make_gate_state(gated)
+        receipt_drift = self._rewrite_first_gate_evidence(
+            receipt_drift,
+            mutate_check=lambda check: check.__setitem__(
+                "commit", "c" * 64
+            ),
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [receipt_drift],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertIn(
+            "gate-receipt-check-failed",
+            {failure["code"] for failure in result["failures"]},
+            result,
+        )
+
+        verifier_drift = self._make_gate_state(gated)
+        policy = json.loads(
+            self.gate_trust_policy_path.read_text(encoding="utf-8")
+        )
+        verifier_path = Path(policy["verifiers"][0]["executable"])
+        verifier_text = verifier_path.read_text(encoding="utf-8")
+        verifier_path.write_text(
+            verifier_text.replace(
+                '"revision": args.revision,',
+                '"revision": "0" * 40,',
+            ),
+            encoding="utf-8",
+        )
+        policy["verifiers"][0][
+            "executable_sha256"
+        ] = hashlib.sha256(verifier_path.read_bytes()).hexdigest()
+        self.gate_trust_policy_path.write_text(
+            json.dumps(policy, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [verifier_drift],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        self.assertTrue(
+            any(
+                failure["code"] == "gate-receipt-check-failed"
+                and "revision" in failure["message"]
+                for failure in result["failures"]
+            ),
+            result,
+        )
+
+    def test_gate_synced_main_rejects_long_placeholder_purpose(self) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target = self._add_p1_change(gated)
+        for marker in ("FIXME", "TODO", "XXX"):
+            with self.subTest(marker=marker):
+                complete = self._make_gate_state(gated)
+                main = (
+                    self.root
+                    / "openspec"
+                    / "specs"
+                    / "example-behavior"
+                    / "spec.md"
+                )
+                content = main.read_text(encoding="utf-8")
+                main.write_text(
+                    content.replace(
+                        gated["capabilities"][0]["purpose"],
+                        "{}: replace this placeholder Purpose with a "
+                        "source-backed capability description before "
+                        "proposing production artifacts.".format(marker),
+                    ),
+                    encoding="utf-8",
+                )
+                result = resolve(
+                    self.root,
+                    gated,
+                    self.index,
+                    target,
+                    [complete],
+                    gate_trust_policy_path=self.gate_trust_policy_path,
+                )
+                self.assertIn(
+                    "synced-main-spec-placeholder-purpose",
+                    {
+                        failure["code"]
+                        for failure in result["failures"]
+                    },
+                    result,
+                )
+
+    def test_gate_invalid_utf8_returns_structured_archive_and_main_failures(
+        self,
+    ) -> None:
+        gated = copy.deepcopy(self.roadmap)
+        target = self._add_p1_change(gated)
+        complete = self._make_gate_state(gated)
+        delta_path = (
+            self.root
+            / "openspec"
+            / "changes"
+            / "archive"
+            / "2026-07-27-add-example-behavior"
+            / "specs"
+            / "example-behavior"
+            / "spec.md"
+        )
+        delta_path.write_bytes(b"\xff\xfe")
+        invalid_delta = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        delta_failure = next(
+            failure
+            for failure in invalid_delta["failures"]
+            if failure["code"] == "archived-delta-invalid-utf8"
+        )
+        self.assertEqual(
+            {
+                key: delta_failure[key]
+                for key in ("change", "capability", "path")
+            },
+            {
+                "change": "add-example-behavior",
+                "capability": "example-behavior",
+                "path": (
+                    "openspec/changes/archive/"
+                    "2026-07-27-add-example-behavior/specs/"
+                    "example-behavior/spec.md"
+                ),
+            },
+        )
+
+        complete = self._make_gate_state(gated)
+        main_path = (
+            self.root
+            / "openspec"
+            / "specs"
+            / "example-behavior"
+            / "spec.md"
+        )
+        main_path.write_bytes(b"\xff\xfe")
+        invalid_main = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [complete],
+            gate_trust_policy_path=self.gate_trust_policy_path,
+        )
+        main_failure = next(
+            failure
+            for failure in invalid_main["failures"]
+            if failure["code"] == "synced-main-spec-invalid-utf8"
+        )
+        self.assertEqual(
+            {
+                key: main_failure[key]
+                for key in ("change", "capability", "path")
+            },
+            {
+                "change": "add-example-behavior",
+                "capability": "example-behavior",
+                "path": "openspec/specs/example-behavior/spec.md",
+            },
+        )
+
     def test_gate_verifier_and_archive_bindings_fail_closed(self) -> None:
         gated = copy.deepcopy(self.roadmap)
         target = self._add_p1_change(gated)
@@ -3766,6 +5031,23 @@ print(json.dumps({
         )
         self.assertIn(
             "gate-trust-policy-unreadable",
+            {failure["code"] for failure in result["failures"]},
+        )
+
+        relative_policy_state = self._make_gate_state(gated)
+        relative_policy = Path(
+            os.path.relpath(self.gate_trust_policy_path, self.root)
+        )
+        result = resolve(
+            self.root,
+            gated,
+            self.index,
+            target,
+            [relative_policy_state],
+            gate_trust_policy_path=relative_policy,
+        )
+        self.assertIn(
+            "gate-trust-policy-not-absolute",
             {failure["code"] for failure in result["failures"]},
         )
 

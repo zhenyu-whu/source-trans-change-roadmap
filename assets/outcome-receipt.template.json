@@ -7,7 +7,7 @@
   "milestone": "p0-complete",
   "change": "<required archived predecessor change>",
   "archive_path": "openspec/changes/archive/YYYY-MM-DD-<change>",
-  "archive_set_sha256": "<same complete archive-set digest as gate state>",
+  "archive_set_sha256": "<same complete required-plus-discovered-overlay archive-set digest as gate state>",
   "checks": [
     {
       "id": "<one exact stage_gate.required_evidence id>",
@@ -18,7 +18,7 @@
       "producer": "<same external trust-policy verifier id>",
       "command": "<exact command identity pinned by external trust policy>",
       "observed_at": "YYYY-MM-DDTHH:MM:SSZ",
-      "commit": "<40- or 64-character lowercase Git object id, or verifier-mapped stable revision>"
+      "commit": "<exact lowercase 40- or 64-hex revision also carried by evidence and verifier output>"
     }
   ],
   "receipt_sha256": "<canonical digest excluding this field>"

@@ -57,9 +57,11 @@ base identity, and ADDED and RENAMED.to as producing a target identity. Reject c
 operations, repeated rename sources or targets, and `RENAMED.from == RENAMED.to`.
 Reject leading/trailing whitespace before identity matching.
 
-One ordered exception is legal: `RENAMED(old→new)` followed by `MODIFIED(new)`. The baseline must
-contain `old`; archive applies rename before modification; the final seed and exact Scenario list
-belong to `new`. No other operation may claim either identity.
+One ordered exception is legal: adjacent `RENAMED(old→new)` followed immediately by
+`MODIFIED(new)`. The baseline must contain `old`; archive applies rename before modification; the
+final seed and exact Scenario list belong to `new`. Reverse order, an intervening operation,
+duplicate claims, and any third operation claiming either identity fail in roadmap validation,
+resolver preconditions, and replay closure.
 
 Native compact outlines preserve content-addressed requirement summaries. Full roadmaps map every
 summary to same-change, same-capability, same-operation-type atomic operations, and every operation
@@ -161,12 +163,35 @@ Each target-stage root directly depends on the anchor through `phase-gate/outcom
 Non-roots inherit it. Every requirement gate is exactly `archived`. Before resolving any
 target/later change, provide one current schema-1.2 gate state with exactly one schema-1.1
 outcome-receipt
-reference per required predecessor. The resolver proves that the predecessor is absent from active
-changes, appears under exactly one real `archive/YYYY-MM-DD-<change>` directory, its archived
-deltas match the roadmap, the complete archive set has the declared digest, and current main specs
-contain the resulting requirement state. It then runs strict spec validation and reruns every
-supplemental `required_evidence` check through an externally selected verifier whose absolute
-executable and SHA-256 are pinned by a policy outside the project root.
+reference per required predecessor. The resolver proves that each required predecessor is absent
+from active changes and appears under exactly one real `archive/YYYY-MM-DD-<change>` directory. It
+also discovers every other real archived change belonging to the roadmap, excludes and rejects an
+already archived propose target, validates each discovered archive independently against its
+capability/operation keys, and requires every dependency of an archived overlay to be archived
+with its declared stage gate applicable. Optional roadmap changes without an archive are skipped;
+optional archived changes are authoritative and cannot be ignored.
+
+Fold discovered deltas in canonical roadmap order and each change's declared operation order.
+Compare current main specs only with the cumulative last-touch result: ADDED/MODIFIED are exact
+blocks, REMOVED is absent, a rename from a known exact block produces an exact renamed block, and a
+rename from an unknown baseline requires old absent/new present until a later MODIFIED makes the
+target exact. This prevents a legitimate later overlay from being compared with every superseded
+historical block. Every touched capability must retain a readable canonical UTF-8 main spec;
+REMOVED means the named requirement is absent, not that the entire capability file or untouched
+requirements may disappear. Reject placeholder Purpose values with the shared Purpose predicate.
+Invalid UTF-8 is a structured failure with change/capability/path identity. The complete
+archive-set digest contains every discovered roadmap archive, including independent overlays whose
+`order` is higher than the current target.
+
+It then runs strict spec validation and reruns every supplemental `required_evidence` check through
+an externally selected verifier whose absolute executable and SHA-256 are pinned by a policy
+outside the project root. The policy argument itself must be explicitly absolute. Receipt and
+canonical evidence envelope carry the same lowercase 40/64-hex revision; the resolver passes that
+revision to the verifier and accepts only exact JSON output that returns it unchanged.
+
+Independently of stage gates, every ordinary propose rejects a target that already has a canonical
+dated archive. This also applies to first-stage changes. Only the explicit forward-test bootstrap
+mode, whose result is never propose-eligible, skips the real target-archive precondition.
 
 `strict-validation`, `implemented`, `specs-synced`, and `archived` are reserved authority, not
 supplemental evidence IDs. Self-attestations cannot substitute for archive, current-spec state, or
