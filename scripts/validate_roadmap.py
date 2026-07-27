@@ -3399,6 +3399,10 @@ def _validate_legacy_source_evidence_corrections(
             for section_id, capability in expected_link_additions
             if section_id == pair[1]
             and capability in impacted_capabilities
+            and pair[0]
+            in recorded_link_changes.get(
+                (section_id, capability), set()
+            )
         }
         required_capabilities = (
             spec_capabilities | link_capabilities
